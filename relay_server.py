@@ -260,6 +260,47 @@ TRAJ_SETTLE_S = 3.0      # after the last point, how long it may take to get the
 BODY_INDEX = {"waist_yaw": 12,
               **{name: 15 + k for k, name in enumerate(ARM_SDK_JOINTS[1:8])},
               **{name: 22 + k for k, name in enumerate(ARM_SDK_JOINTS[8:])}}
+
+
+def _env_clamped(name, default, lo, hi):
+    """A float from the environment in [lo, hi]; unset or not a number = `default`."""
+    try:
+        v = float(os.environ.get(name, "") or default)
+    except ValueError:
+        v = default
+    return min(hi, max(lo, v if math.isfinite(v) else default))
+
+
+# GESTURES (`gesture_<name>` on /cmd, G1 only, 2026-12-03): Unitree's arm actions replayed by the
+# relay through rt/arm_sdk while the robot stands in WALK. The app's `action_*` verbs only play
+# in Run, and in Run the G1 lowers its knees for the gesture and, half the time, tips backward
+# when it straightens up afterwards (left kiss: 3 of 6 needed a rescue step); in Walk it stands
+# lower and never tipped. So each action's ARM path was recorded (tools/extract_gesture.py ->
+# gestures/<name>.json, 50 Hz, frame 0 = the rest pose before it) and is played back here, the
+# robot's own controller keeping the legs. The sender runs its `gesture` profile
+# (JOINT_CTL_PROFILE, PROFILES in src/joint_ctl_core.hpp): the recording's speed, no hands.
+GESTURE_DIR = os.environ.get("GESTURE_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "gestures")
+# The recording time-scaled: t = frame / rate_hz / speed. The plan: 0.5, then 0.75, then 1.0,
+# measuring the torso's tilt each time — only this line of relay.env changes between them.
+GESTURE_SPEED = _env_clamped("GESTURE_SPEED", 0.5, 0.1, 1.0)
+# rad/s: passed to the sender (its gesture profile caps it at 6.0, the same as here) and the
+# most a gesture may ask between two frames; one that needs more at GESTURE_SPEED is skipped at
+# load. The recordings peak at 5.45 rad/s (high_wave), 2-3.8 for the rest.
+GESTURE_MAX_VEL = _env_clamped("GESTURE_MAX_VEL", 6.0, 0.05, 6.0)
+GESTURE_MAX_VEL_CAP = 6.0          # mirror of the sender's cap, tests/test_gestures.py reads both
+# From where the arm IS to frame 0 (the recording's rest pose; Walk's own rest is near it) at
+# this pace, and never in less than GESTURE_LEAD_MIN_S: the one segment no recording covers.
+GESTURE_LEAD_VEL = 0.5
+GESTURE_LEAD_MIN_S = 1.0
+# How long /cmd waits for the sender's answer to `take` (it joins DDS and reads the robot once,
+# ~1.5 s): long enough that "not in Walk" comes back as a 409 to the caller, short enough for the
+# executor's 4 s timeout. The gesture itself never holds the HTTP call.
+GESTURE_TAKE_WAIT_S = 2.5
+# After the take: the weight ramp (1 s in the gesture profile) and a first measured pose.
+GESTURE_READY_S = 3.0
+GESTURE_PREFIX = "gesture_"
+_GESTURE_NAME = re.compile(r"^[a-z0-9_]{1,40}$")
 # What the sender's replies look like: "<ok|err> ... state=<s> w=<weight>".
 _JOINT_REPLY = re.compile(r"^(ok|err)\b(.*?)\s+state=(\w+)\s+w=([0-9.]+)$")
 _JOINT_NAME = re.compile(r"^[a-z_]{1,40}$")
@@ -1337,19 +1378,21 @@ def validate_safe_pose(pose, allowed):
 class Trajectory:
     """Runs ONE validated trajectory inside a control session, on its own thread.
 
-    Every 1/TRAJ_HZ s it sends the sender one `targets` line: the pose interpolated for that
+    Every 1/hz s (TRAJ_HZ unless the caller says: a gesture is fed at its recording's 50 Hz) it
+    sends the sender one `targets` line: the pose interpolated for that
     instant (from the measured pose to the first point, then point to point), and each point's
     finger targets once its time comes. The planner contract (G1.md §6.9): progress while it
     runs; a result — success (every joint within TRAJ_TOL of the last point, measured), uncertain
     (not there TRAJ_SETTLE_S after the end, or no measured pose to tell), failure (a stall, a hot
     motor, the release, the sender refusing) — and cancel, which freezes the arm where it is."""
 
-    def __init__(self, ctl, points, start=None, measured=None):
+    def __init__(self, ctl, points, start=None, measured=None, hz=None):
         self.ctl = ctl
         self.points = points
         self.start = dict(start or {})
         self.measured = measured or (lambda: None)
-        self.hz, self.tol, self.settle_s = TRAJ_HZ, TRAJ_TOL, TRAJ_SETTLE_S
+        self.hz = TRAJ_HZ if hz is None else hz
+        self.tol, self.settle_s = TRAJ_TOL, TRAJ_SETTLE_S
         self.joints = list(points[0][1])
         self.duration = points[-1][0]
         self.state, self.reason, self.error = "running", None, None
@@ -1381,7 +1424,7 @@ class Trajectory:
 
     def _send(self, line):
         with self.ctl.lock:
-            if not self.ctl.busy() or self.ctl.traj is not self:
+            if not self.ctl.alive() or self.ctl.traj is not self:
                 return "err no control session"
             return self.ctl._send(line)
 
@@ -1484,11 +1527,22 @@ class JointControl:
         self.retreat = None                 # {"state": running | done, "reason", "result"}
         self.last_client = 0.0
         self.take_pose = None               # where the arm was at `take`: PC1's own pose
+        self.profile = None                 # the open session's sender profile
+        self.reserved = False               # see busy()
+        # Called with the reason by release_all before it releases: a gesture still starting
+        # (no session yet) must not go on to take the arms after a stop.
+        self.on_release_all = None
 
-    def busy(self):
-        """True while a session holds (or is handing back) the arms."""
+    def alive(self):
+        """True while a session's sender runs: it holds (or is handing back) the arms."""
         proc = self.proc
         return proc is not None and proc.poll() is None
+
+    def busy(self):
+        """The arms are spoken for: a session holds them, or a gesture is about to take them
+        (`reserved`, set by GesturePlayer while its sender starts). What /cmd, UDP and the walk
+        ask before moving the robot; nothing else may take the arms meanwhile."""
+        return self.reserved or self.alive()
 
     def _read(self, proc):
         for line in proc.stdout:
@@ -1547,13 +1601,19 @@ class JointControl:
                "grasp": dict(self.grasp)}
         return (200 if ok else code_err), out
 
-    def take(self, safe=None):
+    def take(self, safe=None, profile="default"):
+        """Spawn the sender and take the arms. `profile` picks its speed limits (PROFILES in
+        joint_ctl_core.hpp): "default" for the Joints page and planners, "gesture" for the
+        relay's own replay of a recorded arm action (GesturePlayer)."""
+        if profile not in ("default", "gesture"):
+            return 400, {"ok": False, "error": f"unknown profile {profile!r}"}
         try:
             safe = validate_safe_pose(safe, set(JOINT_CTL_ALLOW))
         except ValueError as exc:
             return 400, {"ok": False, "error": str(exc)}
         with self.lock:
-            if self.busy():
+            # A reservation is the gesture's own: only its take goes through it.
+            if self.alive() or (self.reserved and profile != "gesture"):
                 return 409, {"ok": False, "error": "the arms are already being controlled",
                              **self.state}
             # Nothing may be walking or playing an arm action when the arms are taken; and
@@ -1564,9 +1624,15 @@ class JointControl:
                 self.cmd_sender.send("stop_move")
             while not self.replies.empty():
                 self.replies.get_nowait()
+            # Always named, never inherited: a JOINT_CTL_PROFILE left in relay.env must not make
+            # the Joints page run at a gesture's speed.
+            env = dict(os.environ, JOINT_CTL_PROFILE=profile)
+            if profile == "gesture":
+                env.update(GESTURE_MAX_VEL=f"{GESTURE_MAX_VEL:g}", HANDS="0")
             try:
                 self.proc = subprocess.Popen(self.argv, stdin=subprocess.PIPE,
-                                             stdout=subprocess.PIPE, text=True, bufsize=1)
+                                             stdout=subprocess.PIPE, text=True, bufsize=1,
+                                             env=env)
             except OSError as exc:
                 self.proc = None
                 return 503, {"ok": False, "error": f"joint sender cannot start: {exc}"}
@@ -1583,6 +1649,7 @@ class JointControl:
                 self._close_locked()
                 return self._answer(reply)
             self.session = secrets.token_hex(8)
+            self.profile = profile
             self.safe, self.retreat = safe, None
             self.last_client = time.monotonic()
             self.take_pose = self.measured()
@@ -1664,7 +1731,7 @@ class JointControl:
             log(f"joint control: no retreat ({exc})")
             return False
         with self.lock:
-            if self.session != session or not self.busy():
+            if self.session != session or not self.alive():
                 return False
             self.retreat = {"state": "running", "reason": reason, "result": None}
             self.traj = Trajectory(self, plan, start=start, measured=self.measured)
@@ -1676,7 +1743,7 @@ class JointControl:
         def finish():
             retreat_traj.thread.join()
             with self.lock:
-                if self.session == session and self.busy():
+                if self.session == session and self.alive():
                     reply = self._send("release")
                     log(f"joint control: released after the retreat: {reply}")
             self.retreat = {"state": "done", "reason": reason,
@@ -1716,7 +1783,7 @@ class JointControl:
         if op == "trajectory":
             return self._start_trajectory(session, points)
         with self.lock:
-            if not self.busy() or self.session is None:
+            if not self.alive() or self.session is None:
                 return 409, {"ok": False, "error": "no control session", **self.state,
                              "event": self.last_event, "event_seq": self.event_seq,
                              "retreat": self.retreat}
@@ -1796,7 +1863,7 @@ class JointControl:
         """Check a trajectory against the session, the allowlist and the speed limit, then run
         it. Answers at once; progress and the result come with every later op (status)."""
         with self.lock:
-            if not self.busy() or self.session is None:
+            if not self.alive() or self.session is None:
                 return 409, {"ok": False, "error": "no control session", **self.state}
             if not isinstance(session, str) or not hmac.compare_digest(session, self.session):
                 return 409, {"ok": False, "error": "another page holds the arms"}
@@ -1811,10 +1878,30 @@ class JointControl:
             self.traj.thread.start()
             return 200, {"ok": True, **self.state, "trajectory": self.traj.snapshot()}
 
+    def run_trajectory(self, session, traj):
+        """Start an already validated Trajectory in `session` (the gesture player's own). False if
+        the session is gone or one is already running."""
+        with self.lock:
+            if self.session != session or not self.alive() or self._traj_running():
+                return False
+            self.traj = traj
+            traj.thread.start()
+            return True
+
+    def release_session(self, session):
+        """Release `session` if it is still the open one; the reply, or None if it was not."""
+        with self.lock:
+            if self.session != session or not self.alive():
+                return None
+            return self._send("release")
+
     def release_all(self, why):
         """Hand the arms back whoever holds them (a stop pressed anywhere, shutdown)."""
+        hook = self.on_release_all
+        if hook is not None:
+            hook(why)
         with self.lock:
-            if not self.busy():
+            if not self.alive():
                 return False
             reply = self._send("release")
         log(f"joint control released ({why}): {reply}")
@@ -1836,9 +1923,262 @@ class JointControl:
             self._close_locked()
 
     def status(self):
-        return {"active": self.busy(), **self.state, "event": self.last_event,
+        return {"active": self.alive(), **self.state, "event": self.last_event,
                 "event_seq": self.event_seq, "allowed": JOINT_CTL_ALLOW,
+                "profile": self.profile if self.alive() else None,
                 "safe": self.safe is not None, "retreat": self.retreat}
+
+
+def gesture_points(gesture, speed, lead):
+    """A gesture's frames as validate_trajectory points: frame 0 at `lead` s (the way there from
+    where the arm is), then one point per frame, time-scaled: t = lead + i / rate_hz / speed."""
+    rate = gesture["rate_hz"] * speed
+    return [{"t": round(lead + i / rate, 4), "q": dict(zip(ARM_SDK_JOINTS, frame))}
+            for i, frame in enumerate(gesture["frames"])]
+
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def load_gesture(path, speed=None, max_vel=None):
+    """gestures/<name>.json as {"name", "rate_hz", "frames", "duration"}, or ValueError.
+
+    Checked whole before anything can play it: the name is the file's, the joints are
+    ARM_SDK_JOINTS in that order, every angle is finite and within +-pi, and — time-scaled by
+    `speed`, after the shortest lead-in — it fits TRAJ_MAX_POINTS and TRAJ_MAX_S and never asks a
+    joint for more than `max_vel` rad/s between two frames (validate_trajectory, the same check
+    it passes again at play time from the measured pose)."""
+    speed = GESTURE_SPEED if speed is None else speed
+    max_vel = GESTURE_MAX_VEL if max_vel is None else max_vel
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if not _GESTURE_NAME.match(stem):
+        raise ValueError("the file name must be [a-z0-9_]{1,40}.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"unreadable: {exc}") from None
+    if not isinstance(d, dict):
+        raise ValueError("not a JSON object")
+    if d.get("name") != stem:
+        raise ValueError(f"its name {d.get('name')!r} is not the file's {stem!r}")
+    if d.get("joints") != ARM_SDK_JOINTS:
+        raise ValueError("joints must be ARM_SDK_JOINTS, in that order")
+    rate = d.get("rate_hz")
+    if not _is_number(rate) or not 10 <= rate <= 500:
+        raise ValueError("rate_hz must be 10-500")
+    frames = d.get("q")
+    if not isinstance(frames, list) or len(frames) < 2:
+        raise ValueError("q must hold at least 2 frames")
+    for n, frame in enumerate(frames):
+        if not isinstance(frame, list) or len(frame) != len(ARM_SDK_JOINTS) or \
+                not all(_is_number(v) and abs(v) <= math.pi for v in frame):
+            raise ValueError(f"frame {n}: {len(ARM_SDK_JOINTS)} finite angles within +-pi")
+    g = {"name": stem, "rate_hz": float(rate), "frames": [[float(v) for v in f] for f in frames],
+         "duration": round((len(frames) - 1) / rate / speed, 2)}
+    validate_trajectory(gesture_points(g, speed, GESTURE_LEAD_MIN_S), set(ARM_SDK_JOINTS),
+                        max_vel=max_vel)
+    return g
+
+
+def load_gestures(directory=None, speed=None, max_vel=None):
+    """{name: gesture} for every gestures/*.json that passes load_gesture. A bad file is skipped
+    with a log line, never a crash: the relay drives the robot, a recording is an extra."""
+    directory = GESTURE_DIR if directory is None else directory
+    try:
+        files = sorted(f for f in os.listdir(directory) if f.endswith(".json"))
+    except OSError as exc:
+        log(f"gestures: none ({exc})")
+        return {}
+    out = {}
+    for f in files:
+        try:
+            g = load_gesture(os.path.join(directory, f), speed, max_vel)
+        except ValueError as exc:
+            log(f"gestures: skipping {f}: {exc}")
+            continue
+        out[g["name"]] = g
+    log(f"gestures: {len(out)} loaded at speed {GESTURE_SPEED if speed is None else speed:g}"
+        f" ({', '.join(sorted(out)) or 'none'})")
+    return out
+
+
+class GesturePlayer:
+    """Plays a recorded arm action (`gesture_<name>` on /cmd) in a joint-control session of its
+    own, on its own thread: take with the sender's gesture profile -> the weight in -> from the
+    measured pose to frame 0 -> the frames at the recording's rate, time-scaled by the speed ->
+    release. G1 only.
+
+      * REFUSED (409) while the arms are held (the Joints page, a planner, a gesture still
+        handing them back), while a walk to a point runs, or while another gesture plays.
+      * A STOP from anywhere (JointControl.release_all: /cmd stop_move, the UDP stop) cancels it
+        and the arms are released; so does the relay shutting down.
+      * /cmd answers once the sender has answered `take` (or after GESTURE_TAKE_WAIT_S), never
+        after the motion: status() — in /health — carries name, state, t, duration, result.
+    """
+
+    def __init__(self, ctl, library, speed=None, max_vel=None, walk=None):
+        self.ctl = ctl
+        self.library = library
+        self.speed = GESTURE_SPEED if speed is None else speed
+        self.max_vel = GESTURE_MAX_VEL if max_vel is None else max_vel
+        self.walk = walk
+        self.lock = threading.Lock()
+        # {name, state: starting | moving | releasing | done, t, duration, lead_s, speed,
+        #  result: success | uncertain | failure | cancelled | refused, reason}
+        self.current = None
+        self.traj = None
+        self.session = None
+        self.cancelled = threading.Event()
+        self.cancel_reason = None
+        self.thread = None
+        ctl.on_release_all = self.cancel
+
+    def verbs(self):
+        return {GESTURE_PREFIX + name for name in self.library}
+
+    def playing(self):
+        cur = self.current
+        return cur is not None and cur["state"] != "done"
+
+    def _set(self, **kw):
+        with self.lock:
+            self.current.update(kw)
+
+    def play(self, name):
+        """(http code, answer) for /cmd: {ok, reply, gesture, duration, speed, state}."""
+        g = self.library.get(name)
+        if g is None:
+            return 400, {"ok": False, "reply": f"err no gesture {name!r}"}
+        with self.lock:
+            if self.playing():
+                return 409, {"ok": False,
+                             "reply": f"err gesture {self.current['name']} is playing"}
+            if self.ctl.busy():
+                return 409, {"ok": False, "reply": "err the arms are held (the Joints page, a "
+                             "planner, or a gesture handing them back): release them first"}
+            if self.walk is not None and self.walk.running():
+                return 409, {"ok": False, "reply": "err the robot is walking to a point: "
+                             "cancel the walk first"}
+            self.ctl.reserved = True        # from here no walk, move or other take
+            self.cancelled.clear()
+            self.cancel_reason = None
+            self.traj, self.session = None, None
+            self.current = {"name": name, "state": "starting", "t": 0.0,
+                            "duration": g["duration"], "lead_s": None, "speed": self.speed,
+                            "result": None, "reason": None}
+            took = threading.Event()
+            self.thread = threading.Thread(target=self._run, args=(g, took), name="gesture",
+                                           daemon=True)
+            self.thread.start()
+        took.wait(GESTURE_TAKE_WAIT_S)
+        cur = self.status()["current"]
+        if cur["result"] == "refused":
+            return 409, {"ok": False, "reply": f"err {cur['reason']}", "gesture": name}
+        return 200, {"ok": True,
+                     "reply": f"ok gesture {name} {g['duration']:.1f} s at {self.speed:.0%}",
+                     "gesture": name, "duration": g["duration"], "speed": self.speed,
+                     "state": cur["state"]}
+
+    def cancel(self, why):
+        """Stop a playing gesture; its thread releases the arms. Called by release_all."""
+        with self.lock:
+            if not self.playing():
+                return False
+            self.cancel_reason = why
+            self.cancelled.set()
+            traj = self.traj
+        if traj is not None:
+            traj.cancelled.set()
+        return True
+
+    def stop(self):
+        """Relay shutdown: cancel, and give the thread a moment to release."""
+        self.cancel("relay shutting down")
+        thread = self.thread
+        if thread is not None:
+            thread.join(timeout=3.0)
+
+    def _run(self, g, took):
+        # The joint stream runs only while someone watches: the gesture watches from before the
+        # take, so the first measured pose is there by the time the weight is in.
+        stream = self.ctl.stream
+        watching = stream is not None and stream.subscribe(internal=True)
+        result, reason = "failure", "internal error"
+        try:
+            result, reason = self._play(g, took)
+        finally:
+            if self.session is not None:
+                self._set(state="releasing")
+                reply = self.ctl.release_session(self.session)
+                log(f"gesture {g['name']}: released: {reply}")
+            self.ctl.reserved = False
+            if watching:
+                stream.unsubscribe(internal=True)
+            traj = self.traj
+            t = min(g["duration"], max(0.0, traj.t - self.current["lead_s"])) if traj else 0.0
+            self._set(state="done", result=result, reason=reason, t=round(t, 2))
+            took.set()
+            audit("-", GESTURE_PREFIX + g["name"], f"speed={self.speed:g}",
+                  f"{result} {reason or ''}".strip())
+
+    def _play(self, g, took):
+        """(result, reason). Leaves self.session set when a session was opened."""
+        if self.cancelled.is_set():
+            return "cancelled", self.cancel_reason
+        code, out = self.ctl.take(profile="gesture")
+        if code != 200:
+            return "refused", out.get("reply") or out.get("error") or f"take failed ({code})"
+        self.session = out["session"]
+        took.set()
+        # Ready: the weight all the way in, and a measured pose to start from. Without one the
+        # way to frame 0 would be the sender's 6 rad/s: never play blind.
+        end = time.monotonic() + GESTURE_READY_S
+        while True:
+            if self.cancelled.is_set():
+                return "cancelled", self.cancel_reason
+            code, st = self.ctl.op(self.session, "keepalive")
+            if code != 200:
+                return "failure", st.get("error") or st.get("reply")
+            start = self.ctl.measured()
+            if st.get("state") == "active" and start is not None:
+                break
+            if time.monotonic() > end:
+                return "failure", ("no measured arm pose (joint stream)" if start is None else
+                                   f"the weight did not come in (state {st.get('state')})")
+            time.sleep(0.05)
+        frame0 = dict(zip(ARM_SDK_JOINTS, g["frames"][0]))
+        far = max(abs(start[j] - v) for j, v in frame0.items())
+        lead = max(GESTURE_LEAD_MIN_S, far / GESTURE_LEAD_VEL)
+        try:
+            plan = validate_trajectory(gesture_points(g, self.speed, lead), set(JOINT_CTL_ALLOW),
+                                       start, self.max_vel)
+        except ValueError as exc:
+            return "failure", str(exc)
+        traj = Trajectory(self.ctl, plan, start=start, measured=self.ctl.measured,
+                          hz=g["rate_hz"])
+        with self.lock:
+            self.current.update(state="moving", lead_s=round(lead, 2))
+            self.traj = traj
+        if not self.ctl.run_trajectory(self.session, traj):
+            return "failure", "the session ended before the gesture started"
+        while traj.thread.is_alive():
+            if self.cancelled.is_set():
+                traj.cancelled.set()
+            traj.thread.join(0.1)
+        if traj.state == "cancelled" and self.cancel_reason:
+            return "cancelled", self.cancel_reason
+        return traj.state, traj.reason
+
+    def status(self):
+        with self.lock:
+            cur = dict(self.current) if self.current else None
+            traj = self.traj
+        if cur is not None and traj is not None and cur["state"] == "moving":
+            cur["t"] = round(min(cur["duration"], max(0.0, traj.t - cur["lead_s"])), 2)
+        return {"available": sorted(self.library), "speed": self.speed,
+                "max_vel": self.max_vel, "current": cur}
 
 
 def wrap_angle(a):
@@ -2439,8 +2779,8 @@ class Walk:
     def start(self, dx, dy, dyaw, lim=None, mode=None, auto=False):
         """(http code, answer). Refused while an arm is held or another walk runs."""
         if self.joint_control is not None and self.joint_control.busy():
-            return 409, {"ok": False, "error": "the Joints page holds the arms: release them "
-                                               "first"}
+            return 409, {"ok": False, "error": "the arms are held (the Joints page or a "
+                                               "gesture): release them first"}
         # Asked before taking the lock (it is an HTTP call): a goto that goes further than
         # Nav2 can tell apart from standing still is Nav2's whenever it is up; a short step or a
         # turn in place stays below (NAV2_MIN_M).
@@ -3429,7 +3769,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True,
                          "sender_alive": bool(proc and proc.poll() is None),
                          "robot_model": ROBOT_MODEL,
-                         "verbs": sorted(VERBS | ARG_VERBS),
+                         "verbs": self._verbs(),
                          # Everything below is configured ON THE ROBOT: the app can only
                          # read it, so the robot reports it instead of the app guessing.
                          "video": video_status(),
@@ -3450,6 +3790,9 @@ class Handler(BaseHTTPRequestHandler):
                          "joint_control": (self.server.joint_control.status()
                                            if self.server.joint_control
                                            else {"active": False, "available": False}),
+                         "gestures": (self.server.gestures.status()
+                                      if getattr(self.server, "gestures", None)
+                                      else {"available": []}),
                          "audio": {"available": self.server.audio is not None}})
 
     def _depth(self):
@@ -3641,6 +3984,12 @@ class Handler(BaseHTTPRequestHandler):
             audit(src, "audio-mic-stream", "-", f"closed {sent / 2 / MIC_RATE:.1f}s")
         return None
 
+    def _verbs(self):
+        """Every verb /cmd takes: the sender's, the ones with arguments, and the gestures (the
+        relay's own, G1 only — never in the sender's table, see tests/test_gestures.py)."""
+        gestures = getattr(self.server, "gestures", None)
+        return sorted(VERBS | ARG_VERBS | (gestures.verbs() if gestures is not None else set()))
+
     def do_POST(self):
         if self.path.split("?")[0].rstrip("/").startswith("/audio/"):
             return self._audio("POST")
@@ -3680,6 +4029,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "ts must be a number"})
             if not math.isfinite(ts):
                 return self._json(400, {"error": "ts must be finite"})
+        # A recorded arm action, played by the relay itself (GesturePlayer). Before the walk's
+        # cancel below on purpose: a gesture does not take over a walk to a point, it waits.
+        gestures = getattr(self.server, "gestures", None)
+        if gestures is not None and verb in gestures.verbs():
+            code, out = gestures.play(verb[len(GESTURE_PREFIX):])
+            audit(src, verb, f"speed={gestures.speed:g}", out.get("reply", "-"))
+            return self._json(code, out)
         # The operator wins over a walk to a point: a stop stops it, anything else takes over.
         if getattr(self.server, "walk", None) is not None and verb not in ("", "keepalive"):
             self.server.walk.cancel(f"{verb} from {src}", stop=verb == "stop_move")
@@ -3688,12 +4044,13 @@ class Handler(BaseHTTPRequestHandler):
             # A stop pressed anywhere also hands back an arm held from the Joints page.
             if self.server.joint_control is not None:
                 self.server.joint_control.release_all(f"stop_move from {src}")
-        # While the page holds an arm, the robot stands: no walking, no arm action fighting it.
+        # While the page (or a gesture) holds an arm, the robot stands: no walking, no arm action
+        # fighting it.
         elif (self.server.joint_control is not None and self.server.joint_control.busy()
               and (verb in ARG_VERBS or verb in G1_ACTIONS)):
             audit(src, verb, "-", "rejected-arms-held")
-            return self._json(409, {"ok": False, "reply": "err the Joints page holds the arms: "
-                                    "release them first"})
+            return self._json(409, {"ok": False, "reply": "err the arms are held (the Joints page "
+                                    "or a gesture): release them first"})
 
         if verb == "move":
             try:
@@ -3727,7 +4084,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             audit(src, verb or "-", "-", "rejected-unknown-verb")
             return self._json(400, {"error": f"unknown verb '{verb}'",
-                                    "allowed": sorted(VERBS | ARG_VERBS)})
+                                    "allowed": self._verbs()})
 
         reply = self.server.sender.send(line)
         audit(src, verb, detail, reply)
@@ -3763,6 +4120,7 @@ def main():
     srv.joint_control = (JointControl([JOINT_SENDER], srv.sender, srv.order, stream=srv.joints)
                          if ROBOT_MODEL == "g1" else None)
     srv.joint_limiter = RateLimiter(JOINT_CTL_MAX_PER_SEC)
+    srv.gestures = None
     # The odometry and the walk to a point, only if the bridge was built (G1 only).
     srv.odom = srv.walk = srv.lidar = srv.trail = None
     if ROBOT_MODEL == "g1":
@@ -3778,6 +4136,8 @@ def main():
             srv.trail = OdomTrail(srv.odom).start()
         else:
             log(f"no {ODOM_BRIDGE}: /odom and /walk are off until ./build.sh is run")
+        # The recorded arm actions, checked once here: a bad file is skipped, not fatal.
+        srv.gestures = GesturePlayer(srv.joint_control, load_gestures(), walk=srv.walk)
     # The speaker, only if its binary was built (a relay pulled but not rebuilt keeps working,
     # it just has no /audio).
     srv.audio = None
@@ -3806,6 +4166,8 @@ def main():
     finally:
         if srv.walk is not None:
             srv.walk.cancel("relay shutting down")
+        if srv.gestures is not None:
+            srv.gestures.stop()
         # The arms first: EOF makes the joint sender ramp its weight down to 0 before exiting,
         # so PC1 has the arms back before anything else goes away.
         if srv.joint_control is not None:

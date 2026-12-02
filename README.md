@@ -145,6 +145,11 @@ RELAY_TOKEN=... ./relay_server.py              # spawns ./command_sender itself
 | `JOINT_CTL_MAX_ACC` | `2.0` | Read by `g1_joint_sender`: rad/s² — how fast a joint's speed may change (smooth starts and stops), capped at 10 |
 | `JOINT_CTL_STALL_FRAC` / `JOINT_CTL_STALL_MS` | `0.3` / `150` | Read by `g1_joint_sender`: a joint pushing over this share of its rated torque (beyond what holding the arm up costs) for this long, short of its command, stops where it is |
 | `JOINT_CTL_FEEDFORWARD` | `1` | Read by `g1_joint_sender`: share (0-1) of the arm's modelled weight sent as torque so the arm does not sag under the kp spring (rule 11 of `joint_ctl_core.hpp`); `0` turns it off |
+| `GESTURE_SPEED` | `0.5` | G1 only: the recorded gestures time-scaled (`t = frame / rate_hz / speed`), clamped 0.1-1.0. Read once at start-up; a gesture too long at this speed (over 60 s) is not offered |
+| `GESTURE_MAX_VEL` | `6.0` | G1 only: rad/s, capped at 6. The most a gesture may ask of a joint between two frames (one that needs more at `GESTURE_SPEED` is skipped at load), and passed to the sender's gesture profile |
+| `GESTURE_MAX_ACC` | `45` | Read by `g1_joint_sender` in the gesture profile only: rad/s², capped at 60 |
+| `GESTURE_STALL_FRAC` | `0.3` | Read by `g1_joint_sender` in the gesture profile only: rule 8's share of the rated torque, 0.1-0.8. **The knob to tune on the robot** if fast arms trip the stall guard on their own inertia |
+| `GESTURE_DIR` | `gestures/` next to `relay_server.py` | G1 only: where the recordings are |
 
 ## Endpoints
 
@@ -223,6 +228,38 @@ per hand every 50 ms, and on release each hand is sent back to where it was at `
 one write is `src/brainco_command.hpp` (finger positions and speeds, registers 1022-1033 only);
 the read-only bridge does not include it, and `tests/test_brainco_modbus.py` fails if it ever
 does. The hand's own protection current stays as BrainCo set it.
+
+### Gestures (G1)
+
+`POST /cmd {"verb": "gesture_<name>"}` plays one of the recorded Unitree arm actions in
+`gestures/` (hug, clap, high_wave, left_kiss, ballerina, present, present_right, x_ray, reject,
+shake_hand) with the robot **standing in Walk**. Why (2026-12-03): the app's own `action_*` only
+play in Run, and in Run the G1 lowers its knees for the gesture and, half the time, tips backward
+straightening up afterwards (left kiss: 3 of 6 needed a rescue step); in Walk it never tipped. So
+`tools/extract_gesture.py` recorded each action's arm path (50 Hz, frame 0 = the rest pose before
+it) and the relay replays it through `rt/arm_sdk`, PC1 keeping the legs.
+
+Each gesture is a joint-control session of its own (`GesturePlayer` in `relay_server.py`): the
+relay spawns `g1_joint_sender` with `JOINT_CTL_PROFILE=gesture` — the recording's speed (6 rad/s,
+45 rad/s² by default, capped at 6 and 60; the fastest recording, high_wave, needs 5.45 rad/s and
+~44 rad/s² over 100 ms at full speed), its own stall share, a 1 s weight ramp and **no hands** —
+waits for the weight to be in, moves from the measured pose to frame 0 at 0.5 rad/s (at least
+1 s), feeds the frames at the recording's 50 Hz time-scaled by `GESTURE_SPEED`, and releases.
+Every other rule of `joint_ctl_core.hpp` holds (Walk only, dead-man, temperature, stall). The
+Joints page's own profile is untouched.
+
+`/cmd` answers once the sender has answered `take` (at most 2.5 s), never after the motion:
+`{ok, reply, gesture, duration, speed, state}`; refused in Run it is a 409 with the sender's
+reason. **409 also** while the arms are held (the Joints page, a planner, a gesture handing them
+back), while a walk to a point runs, or while another gesture plays; and while a gesture plays,
+`move`, the arm actions and `take` are refused as for the Joints page. **`stop_move` (HTTP or
+UDP) cancels it and releases the arms**; so does the relay shutting down. `GET /health` lists the
+`gesture_*` verbs with the others and reports `gestures: {available, speed, max_vel, current:
+{name, state: starting | moving | releasing | done, t, duration, lead_s, result: success |
+uncertain | failure | cancelled | refused, reason}}`. The files are checked at start-up (joints
+in `ARM_SDK_JOINTS` order, finite, within ±π, at most 600 frames, and within 60 s and
+`GESTURE_MAX_VEL` at `GESTURE_SPEED`); a bad one is skipped with a log line. The verbs are the
+relay's own, not `g1_command_sender`'s. Test: `pytest tests/test_gestures.py`.
 
 Allowed verbs: `move`, `stop_move`, `stand_up`, `stand_down`, `damp`, `balance_stand`,
 `recovery_stand`, `sit`, `rise_sit`, `hello`, `stretch`, `scrape`, `heart`, `pose_on`,
