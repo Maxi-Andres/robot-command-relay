@@ -211,7 +211,7 @@ struct Config {
     bool hands = true;                // rule 10 at all: false = no hand is ever taken or written
 };
 
-// PROFILES (2026-12-03). What a session is FOR picks its speed limits, at spawn
+// PROFILES (2026-12-02). What a session is FOR picks its speed limits, at spawn
 // (JOINT_CTL_PROFILE); every other rule above is the same for all of them.
 //   default   the Joints page and the planners: an operator or an IK moving an arm near things.
 //             Exactly the limits of before profiles existed.

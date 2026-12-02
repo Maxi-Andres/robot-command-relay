@@ -689,7 +689,7 @@ int main() {
         check(std::fabs(o.tau[15 - FIRST]) <= 2.5f + 1e-4f && std::fabs(o.tau[15 - FIRST]) > 2.4f,
               "never more than ff_max_frac of the rated effort");
     }
-    // Profiles (2026-12-03): the gesture replay's speed limits, and the default left as it was.
+    // Profiles (2026-12-02): the gesture replay's speed limits, and the default left as it was.
     {
         struct FakeEnv {
             std::vector<std::pair<std::string, std::string>> kv;

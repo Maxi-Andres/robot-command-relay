@@ -1,6 +1,6 @@
 """Recorded arm actions replayed by the relay: `gesture_<name>` on /cmd (GesturePlayer).
 
-Why they exist (2026-12-03): Unitree's own arm actions only play in Run, and in Run the G1 tipped
+Why they exist (2026-12-02): Unitree's own arm actions only play in Run, and in Run the G1 tipped
 backward straightening up after them; in Walk it never did. So the relay plays the recorded arm
 path itself through g1_joint_sender's `gesture` profile, the robot standing in Walk.
 

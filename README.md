@@ -233,7 +233,7 @@ does. The hand's own protection current stays as BrainCo set it.
 
 `POST /cmd {"verb": "gesture_<name>"}` plays one of the recorded Unitree arm actions in
 `gestures/` (hug, clap, high_wave, left_kiss, ballerina, present, present_right, x_ray, reject,
-shake_hand) with the robot **standing in Walk**. Why (2026-12-03): the app's own `action_*` only
+shake_hand) with the robot **standing in Walk**. Why (2026-12-02): the app's own `action_*` only
 play in Run, and in Run the G1 lowers its knees for the gesture and, half the time, tips backward
 straightening up afterwards (left kiss: 3 of 6 needed a rescue step); in Walk it never tipped. So
 `tools/extract_gesture.py` recorded each action's arm path (50 Hz, frame 0 = the rest pose before

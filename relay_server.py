@@ -271,7 +271,7 @@ def _env_clamped(name, default, lo, hi):
     return min(hi, max(lo, v if math.isfinite(v) else default))
 
 
-# GESTURES (`gesture_<name>` on /cmd, G1 only, 2026-12-03): Unitree's arm actions replayed by the
+# GESTURES (`gesture_<name>` on /cmd, G1 only, 2026-12-02): Unitree's arm actions replayed by the
 # relay through rt/arm_sdk while the robot stands in WALK. The app's `action_*` verbs only play
 # in Run, and in Run the G1 lowers its knees for the gesture and, half the time, tips backward
 # when it straightens up afterwards (left kiss: 3 of 6 needed a rescue step); in Walk it stands

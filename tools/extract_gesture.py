@@ -2,7 +2,7 @@
 
 Why: the app's arm actions (`action_*`, SetFsmId(550000 + code)) only play in Run, and in Run
 the robot lowers its stance for them and tips backward when it straightens up afterwards
-(measured 2026-12-03: left kiss, 3 of 6). The arms' path is what we want, not the legs'. Played
+(measured 2026-12-02: left kiss, 3 of 6). The arms' path is what we want, not the legs'. Played
 back through rt/arm_sdk the robot can stay in Walk and its own controller keeps the legs.
 
 usage: python3 tools/extract_gesture.py rec.csv [--out gestures/] [--rate 50] [--only left_kiss]
@@ -35,7 +35,7 @@ JOINTS = [
     "right_shoulder_pitch", "right_shoulder_roll", "right_shoulder_yaw", "right_elbow",
     "right_wrist_roll", "right_wrist_pitch", "right_wrist_yaw",
 ]
-# 550000 + code. Named by what the robot DOES, as the user watched it on 2026-12-03 — several
+# 550000 + code. Named by what the robot DOES, as the user watched it on 2026-12-02 — several
 # of the app's names are wrong: 565 "High five clap" is a high wave, 535 "Face wave" claps,
 # 561 "Heart" is a ballerina pose, 529 "Hands up" presents something on both palms and 550
 # "Right hand up" does it with the right hand only.
