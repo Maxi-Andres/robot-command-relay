@@ -19,6 +19,11 @@
 // It never writes rt/lowcmd: PC1 keeps balancing the robot the whole time.
 //
 // Configuration, all optional (relay.env):
+//   JOINT_CTL_PROFILE   default | gesture — the speed limits below, and their caps, are the
+//                       profile's (PROFILES in joint_ctl_core.hpp): `gesture` reads
+//                       GESTURE_MAX_VEL (6.0, cap 6), GESTURE_MAX_ACC (45, cap 60) and
+//                       GESTURE_STALL_FRAC (0.3, 0.1-0.8) instead of the three JOINT_CTL_ ones,
+//                       ramps the weight in 1 s and never touches the hands.   (default)
 //   JOINT_CTL_ALLOW     joints that accept a target, comma-separated  (every arm joint + waist yaw)
 //   JOINT_CTL_FSM_OK    FSM ids control may start and stay in         (500,501)
 //   JOINT_CTL_MAX_VEL   rad/s (capped at 1.0)                         (0.5)
@@ -72,10 +77,7 @@ const char* env_s(const char* k, const char* d) {
 }
 
 float env_f(const char* k, float d, float lo, float hi) {
-    const char* v = getenv(k);
-    float x = (v && *v) ? strtof(v, nullptr) : d;
-    if (!std::isfinite(x)) x = d;
-    return std::min(hi, std::max(lo, x));
+    return jointctl::parse_clamped(getenv(k), d, lo, hi);
 }
 
 template <class Out, class F>
@@ -136,9 +138,13 @@ int main() {
     cfg.fsm_ok.clear();
     split_csv(env_s("JOINT_CTL_FSM_OK", "500,501"),
               [](const std::string& s) { return atoi(s.c_str()); }, cfg.fsm_ok);
-    cfg.max_vel = env_f("JOINT_CTL_MAX_VEL", 0.5f, 0.05f, 1.0f);
-    cfg.max_acc = env_f("JOINT_CTL_MAX_ACC", 2.0f, 0.2f, 10.0f);
-    cfg.stall_frac = env_f("JOINT_CTL_STALL_FRAC", 0.3f, 0.1f, 0.8f);
+    // Speed, acceleration, stall share, weight ramp and hands: the profile's.
+    const std::string profile = env_s("JOINT_CTL_PROFILE", "default");
+    if (!jointctl::apply_profile(cfg, profile, [](const char* k) { return getenv(k); })) {
+        std::cerr << "[g1-joint-sender] unknown JOINT_CTL_PROFILE: " << profile << std::endl;
+        return 2;
+    }
+    if (std::string(env_s("HANDS", "1")) == "0") cfg.hands = false;   // can only turn them off
     cfg.stall_ms = static_cast<long>(env_f("JOINT_CTL_STALL_MS", 150, 50, 1000));
     cfg.max_excursion = env_f("JOINT_CTL_EXCURSION", 0.0f, 0.0f, 6.3f);
     cfg.deadman_ms = static_cast<long>(env_f("JOINT_CTL_DEADMAN_MS", 1000, 200, 5000));
@@ -149,12 +155,13 @@ int main() {
     cfg.hand_speed = static_cast<int>(env_f("HAND_SPEED", 300, 1, 600));
     cfg.ff_gain = env_f("JOINT_CTL_FEEDFORWARD", 1.0f, 0.0f, 1.0f);
 
-    std::cerr << "[g1-joint-sender] iface=" << iface << " allow="
+    std::cerr << "[g1-joint-sender] iface=" << iface << " profile=" << profile << " allow="
               << (allow_env.empty() ? std::string("all") : allow_env)
               << " max_vel=" << cfg.max_vel << " max_acc=" << cfg.max_acc
               << " stall=" << cfg.stall_frac << "/" << cfg.stall_ms << "ms excursion="
               << cfg.max_excursion << " deadman=" << cfg.deadman_ms << "/" << cfg.release_ms
-              << "ms feedforward=" << cfg.ff_gain << std::endl;
+              << "ms feedforward=" << cfg.ff_gain << " ramp=" << cfg.ramp_s
+              << "s hands=" << cfg.hands << std::endl;
 
     Shared sh;
     jointctl::Controller ctl(cfg);
@@ -231,7 +238,7 @@ int main() {
     // The hands: found once, then read (and, inside a session, written) by a thread of their own
     // so a slow or missing hand never delays the arms' 200 Hz loop.
     std::unique_ptr<brainco::Port> hand_port[2];
-    if (std::string(env_s("HANDS", "1")) != "0") {
+    if (cfg.hands) {
         hand_port[0] = brainco::find_hand(brainco::LEFT_ID);
         hand_port[1] = brainco::find_hand(brainco::RIGHT_ID,
                                           hand_port[0] ? hand_port[0]->path() : "");

@@ -56,6 +56,7 @@
 //      means the whole upper body, and a hand left closed after the page let go surprised them.
 //      `keep_hands` (2026-11-03) makes the hands' CURRENT targets their release pose instead: a
 //      planner that folded the hand to go home wants it to stay folded, not reopen at the end.
+//      A profile without hands (`gesture`, see PROFILES) takes neither hand: no finger moves.
 //  11. HOLD THE ARM'S OWN WEIGHT (gravity feedforward, 2026-10-22). With only the kp spring, an
 //      arm sags until the spring pays for its weight: 8.5 N·m on a raised left shoulder at kp 60
 //      is ~8° below the target, centimetres at the hand — no grasp works like that. Each joint's
@@ -207,7 +208,79 @@ struct Config {
     long grasp_settle_ms = 200;       // ... every flexing finger stopped this long = settled
     int grasp_current_ma = 250;       // ... the squeeze on a held object (brainco caps it at 450)
     long thumb_rotate_ms = 800;       // ... longest wait for the thumb to turn before closing
+    bool hands = true;                // rule 10 at all: false = no hand is ever taken or written
 };
+
+// PROFILES (2026-12-03). What a session is FOR picks its speed limits, at spawn
+// (JOINT_CTL_PROFILE); every other rule above is the same for all of them.
+//   default   the Joints page and the planners: an operator or an IK moving an arm near things.
+//             Exactly the limits of before profiles existed.
+//   gesture   the relay replaying a recorded Unitree arm action (gestures/*.json, the
+//             `gesture_<name>` verbs) with the robot standing in Walk. Unitree's actions only
+//             play in Run, and in Run the G1 lowers its knees for them and tipped backward
+//             straightening up afterwards (left kiss: 3 of 6 needed a rescue step); in Walk it
+//             never tipped. So the relay plays the same arm path itself, and needs the speed of
+//             the recording: the fastest (high_wave) moves a joint at 5.45 rad/s between two
+//             50 Hz frames, the rest at 2-3.8. Accelerations, filtered over 100 ms (5 frames:
+//             the raw differences are encoder noise, 85 rad/s² on x_ray), peak at 43.7 rad/s²
+//             (high_wave's right elbow; 30 over 180 ms), 21-33 for clap, left_kiss, reject and
+//             x_ray, 9-13 for the rest — all at full speed; at GESTURE_SPEED 0.5 a quarter of
+//             that. Default 45 covers the recording at 100 %; the cap, 60, is ~1.4x it.
+//             A max_acc under what a gesture needs does not break it, it lags it: following a
+//             target moving at v the command trails it by v/(2·max_acc) seconds (~50 ms at
+//             high_wave's peak with 45).
+//             The weight ramp is 1 s instead of 2: a gesture starts where the arm is and ends at
+//             the rest pose it was recorded from, so there is little for the hand-over to blend,
+//             and the session is two seconds shorter.
+//             No hands: the recordings have no fingers, and a gesture must never move them.
+//             STALL (rule 8) is the knob to tune on the robot: fast arms carry inertial torque
+//             that the gravity model does not, and may read as pushing. GESTURE_STALL_FRAC starts
+//             at today's 0.3 and is capped at 0.8; raise it only after measuring a false stall.
+// Each profile reads its own variables, so relay.env's settings for the Joints page never leak
+// into a gesture and the reverse. The caps are here and not in relay.env so that a typo cannot
+// make an arm fast; an unknown profile is refused (apply_profile returns false).
+struct Profile {
+    const char* name;
+    const char* vel_env;
+    float vel, vel_cap;               // rad/s: default and hard cap
+    const char* acc_env;
+    float acc, acc_cap;               // rad/s²
+    const char* stall_env;
+    float stall;                      // rule 8's share of the rated effort (cap: STALL_FRAC_MAX)
+    float ramp_s;
+    bool hands;
+};
+constexpr float VEL_MIN = 0.05f, ACC_MIN = 0.2f;
+constexpr float STALL_FRAC_MIN = 0.1f, STALL_FRAC_MAX = 0.8f;
+constexpr Profile PROFILES[] = {
+    {"default", "JOINT_CTL_MAX_VEL", 0.5f, 1.0f, "JOINT_CTL_MAX_ACC", 2.0f, 10.0f,
+     "JOINT_CTL_STALL_FRAC", 0.3f, 2.0f, true},
+    {"gesture", "GESTURE_MAX_VEL", 6.0f, 6.0f, "GESTURE_MAX_ACC", 45.0f, 60.0f,
+     "GESTURE_STALL_FRAC", 0.3f, 1.0f, false},
+};
+
+// An env value as a number in [lo, hi]; unset, empty or not a number = `d`.
+inline float parse_clamped(const char* v, float d, float lo, float hi) {
+    float x = (v && *v) ? std::strtof(v, nullptr) : d;
+    if (!std::isfinite(x)) x = d;
+    return std::min(hi, std::max(lo, x));
+}
+
+// The profile `name`'s limits into `cfg`, each read through `env` (key -> value or nullptr) and
+// clamped to the profile's caps. False for an unknown profile: `cfg` is left untouched.
+template <class Env>
+bool apply_profile(Config& cfg, const std::string& name, Env env) {
+    for (const Profile& p : PROFILES) {
+        if (name != p.name) continue;
+        cfg.max_vel = parse_clamped(env(p.vel_env), p.vel, VEL_MIN, p.vel_cap);
+        cfg.max_acc = parse_clamped(env(p.acc_env), p.acc, ACC_MIN, p.acc_cap);
+        cfg.stall_frac = parse_clamped(env(p.stall_env), p.stall, STALL_FRAC_MIN, STALL_FRAC_MAX);
+        cfg.ramp_s = p.ramp_s;
+        cfg.hands = p.hands;
+        return true;
+    }
+    return false;
+}
 
 // What the robot reports, as the caller last saw it.
 struct Inputs {
@@ -749,7 +822,7 @@ private:
         // Rule 10: a hand is taken only if it answered just now, and its targets start at
         // where its fingers are — taking control never moves a finger.
         for (int h = 0; h < 2; ++h) {
-            hand_taken_[h] = in.hand_ok[h];
+            hand_taken_[h] = cfg_.hands && in.hand_ok[h];
             hand_dirty_[h] = false;
             for (int f = 0; f < HAND_FINGERS; ++f)
                 hand_origin_[h][f] = hand_goal_[h][f] =

@@ -689,6 +689,99 @@ int main() {
         check(std::fabs(o.tau[15 - FIRST]) <= 2.5f + 1e-4f && std::fabs(o.tau[15 - FIRST]) > 2.4f,
               "never more than ff_max_frac of the rated effort");
     }
+    // Profiles (2026-12-03): the gesture replay's speed limits, and the default left as it was.
+    {
+        struct FakeEnv {
+            std::vector<std::pair<std::string, std::string>> kv;
+            const char* operator()(const char* k) const {
+                for (const auto& p : kv)
+                    if (p.first == k) return p.second.c_str();
+                return nullptr;
+            }
+        };
+        auto near = [](float a, float b) { return std::fabs(a - b) < 1e-6f; };
+        Config d;
+        check(apply_profile(d, "default", FakeEnv{}) && near(d.max_vel, 0.5f) &&
+                  near(d.max_acc, 2.0f) && near(d.stall_frac, 0.3f) && near(d.ramp_s, 2.0f) &&
+                  d.hands,
+              "default profile, nothing set: exactly the limits of before profiles");
+        Config dc;
+        apply_profile(dc, "default", FakeEnv{{{"JOINT_CTL_MAX_VEL", "6"},
+                                              {"JOINT_CTL_MAX_ACC", "45"},
+                                              {"JOINT_CTL_STALL_FRAC", "0.95"}}});
+        check(near(dc.max_vel, 1.0f) && near(dc.max_acc, 10.0f) && near(dc.stall_frac, 0.8f),
+              "default profile: still capped at 1 rad/s, 10 rad/s², 0.8, whatever relay.env says");
+        Config dg;
+        apply_profile(dg, "default", FakeEnv{{{"GESTURE_MAX_VEL", "6"}, {"GESTURE_MAX_ACC", "60"}}});
+        check(near(dg.max_vel, 0.5f) && near(dg.max_acc, 2.0f),
+              "default profile ignores the gesture variables");
+
+        Config g;
+        check(apply_profile(g, "gesture", FakeEnv{}) && near(g.max_vel, 6.0f) &&
+                  near(g.max_acc, 45.0f) && near(g.stall_frac, 0.3f) && near(g.ramp_s, 1.0f) &&
+                  !g.hands,
+              "gesture profile, nothing set: 6 rad/s, 45 rad/s², stall 0.3, 1 s ramp, no hands");
+        Config gc;
+        apply_profile(gc, "gesture", FakeEnv{{{"GESTURE_MAX_VEL", "50"},
+                                              {"GESTURE_MAX_ACC", "1000"},
+                                              {"GESTURE_STALL_FRAC", "0.95"}}});
+        check(near(gc.max_vel, 6.0f) && near(gc.max_acc, 60.0f) && near(gc.stall_frac, 0.8f),
+              "gesture profile: capped at 6 rad/s, 60 rad/s², stall 0.8");
+        Config gn;
+        apply_profile(gn, "gesture", FakeEnv{{{"GESTURE_MAX_VEL", "nan"},
+                                              {"GESTURE_MAX_ACC", "fast"},
+                                              {"GESTURE_STALL_FRAC", ""},
+                                              {"JOINT_CTL_MAX_VEL", "0.2"}}});
+        check(near(gn.max_vel, 6.0f) && near(gn.max_acc, ACC_MIN) && near(gn.stall_frac, 0.3f),
+              "gesture profile: NaN or unset is the default, text the minimum; JOINT_CTL_ ignored");
+        Config u;
+        check(!apply_profile(u, "gestures", FakeEnv{}) && near(u.max_vel, 0.5f),
+              "an unknown profile is refused and changes nothing");
+
+        // The caps reach the controller: a target running away at high_wave's 5.45 rad/s,
+        // moved every 20 ms (the relay's 50 Hz feed), ticked at the sender's 200 Hz.
+        auto chase = [&](const Config& cfg, float& lag_max, float& end_err, float& ramp_end) {
+            Controller c{cfg};
+            Inputs in = standing();
+            long long t = 0;
+            std::vector<std::string> ev;
+            c.handle("take", t, in);
+            ramp_end = -1;
+            for (int k = 0; k < 600 && c.state() != State::Active; ++k) {
+                t += 5;
+                c.tick(t, 0.005f, in, ev);
+                if (c.state() == State::Active) ramp_end = t / 1000.0f;
+            }
+            const float q0 = in.q[L_ELBOW], v = 5.45f;
+            lag_max = 0;
+            float goal = q0;
+            for (int k = 0; k < 400; ++k) {               // 2 s
+                if (k % 4 == 0) {
+                    goal = std::min(2.0f, q0 + v * k * 0.005f);
+                    c.handle("target left_elbow " + std::to_string(goal), t, in);
+                }
+                t += 5;
+                c.tick(t, 0.005f, in, ev);
+                if (goal < 2.0f) lag_max = std::max(lag_max, goal - c.commanded(L_ELBOW_ARM));
+            }
+            end_err = std::fabs(c.goal(L_ELBOW_ARM) - c.commanded(L_ELBOW_ARM));
+        };
+        float lag, err, ramp;
+        chase(g, lag, err, ramp);
+        check(ramp > 0.95f && ramp < 1.1f, "gesture profile: the weight is in after ~1 s");
+        check(lag < 0.40f && err < 1e-4f,
+              "gesture profile: keeps up with 5.45 rad/s (lag < 0.4 rad) and arrives");
+        chase(d, lag, err, ramp);
+        check(ramp > 1.95f && ramp < 2.1f && lag > 0.5f,
+              "default profile: 2 s ramp, and the same chase falls far behind at 0.5 rad/s");
+        Controller nh{g};
+        Inputs in = standing();
+        in.hand_ok[0] = in.hand_ok[1] = true;
+        nh.handle("take", 0, in);
+        check(starts(nh.handle("hand left 1 500", 1, in), "err left hand not available") &&
+                  !nh.hand_taken(0) && !nh.hand_taken(1),
+              "gesture profile: no hand is taken even when both answer");
+    }
     std::printf(failures ? "FAILED: %d\n" : "PASS\n", failures);
     return failures ? 1 : 0;
 }
