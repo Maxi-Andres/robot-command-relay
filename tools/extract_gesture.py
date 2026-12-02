@@ -10,7 +10,10 @@ usage: python3 tools/extract_gesture.py rec.csv [--out gestures/] [--rate 50] [-
 For every action request in rec.csv.events.csv it takes the rows from the request until the
 arms are back at the pose they had before it (held 0.5 s), or until the next ACTION request
 (an "end action" or a velocity command is not a cut: the arms' way back is part of the
-gesture), and writes the first clean take of each to gestures/<name>.json:
+gesture), and writes the take of each that moves the most to gestures/<name>.json — a press
+that did not play (the robot busy, not in Run) still "returns to rest" and must not win.
+A hold (the arms still for longer than HOLD_MAX_S, e.g. reject or shake_hand until pressed
+again) is shortened to HOLD_MAX_S: the replay is a gesture, not a pose to keep.
     {"name", "source": "unitree action <code>", "rate_hz", "joints": [...],
      "q": [[rad per joint] per frame], "recorded": <capture file and time>}
 Frame 0 is the pre-action pose; the player blends into it from wherever the arms are.
@@ -44,7 +47,11 @@ ACTIONS = {
 REST_TOL = math.radians(4.0)   # every arm joint within this of the pre-action pose
 REST_HOLD_S = 0.5
 MOVE_TOL = math.radians(2.0)   # the action has started once any joint moved this much
+MIN_PEAK = math.radians(10.0)  # and only counts as back at rest once it went this far
+SAME_PEAK = math.radians(5.0)  # two takes this close in reach: the shorter one wins
 MAX_S = 30.0
+HOLD_MAX_S = 1.5
+STILL_RAD_S = math.radians(3.0)  # every joint slower than this = the arms are holding
 
 
 def arg(name, default):
@@ -81,6 +88,7 @@ def cut(rows, t_req, t_next):
     i0 = next(i for i, (t, _) in enumerate(rows) if t >= t_req)
     rest = rows[max(0, i0 - 1)][1]
     started = None
+    went_out = False
     held_since = None
     for i in range(i0, len(rows)):
         t, q = rows[i]
@@ -91,7 +99,8 @@ def cut(rows, t_req, t_next):
             if dev > MOVE_TOL:
                 started = i
             continue
-        if dev < REST_TOL:
+        went_out = went_out or dev > MIN_PEAK
+        if went_out and dev < REST_TOL:
             held_since = held_since if held_since is not None else t
             if t - held_since >= REST_HOLD_S:
                 return rest, i0, i, "back at rest"
@@ -112,6 +121,21 @@ def resample(rows, i0, i1, rate):
     return out
 
 
+def squeeze_holds(frames, rate):
+    """Shorten every run of still frames longer than HOLD_MAX_S to HOLD_MAX_S."""
+    out, still = [frames[0]], 0
+    keep = int(HOLD_MAX_S * rate)
+    for prev, cur in zip(frames, frames[1:]):
+        if max(abs(a - b) for a, b in zip(prev, cur)) * rate < STILL_RAD_S:
+            still += 1
+            if still > keep:
+                continue
+        else:
+            still = 0
+        out.append(cur)
+    return out
+
+
 def main():
     cap = sys.argv[1]
     out_dir = arg("--out", "gestures")
@@ -120,36 +144,40 @@ def main():
     rows = load_rows(cap)
     acts = load_requests(cap + ".events.csv")
     os.makedirs(out_dir, exist_ok=True)
-    seen = {}
+    best = {}
     for t_req, code in acts:
         if code is None:
             continue
         name = ACTIONS.get(code, f"action_{code}")
         if only and name != only:
             continue
-        if name in seen:
-            continue  # the first clean take wins; re-record to replace it
         t_next = min([t for t, _ in acts if t > t_req + 0.2] + [float("inf")])
         rest, i0, i1, why = cut(rows, t_req, t_next)
         if why != "back at rest":
             print(f"{name:14s} skipped: {why}")
             continue
-        frames = [[round(x, 4) for x in rest], *resample(rows, i0, i1, rate)]
+        frames = squeeze_holds([[round(x, 4) for x in rest], *resample(rows, i0, i1, rate)], rate)
         dur = (len(frames) - 1) / rate
         peak = max(max(abs(a - b) for a, b in zip(f, rest)) for f in frames)
-        doc = {
+        print(f"  take {name:14s} at {t_req:.1f}: {dur:5.1f} s, peak {math.degrees(peak):5.1f} deg")
+        if name in best:
+            b_peak, b_dur = best[name][0], best[name][1]
+            if peak < b_peak - SAME_PEAK or (abs(peak - b_peak) <= SAME_PEAK and dur >= b_dur):
+                continue
+        best[name] = (peak, dur, len(frames), why, {
             "name": name,
             "source": f"unitree action {550000 + code}",
             "rate_hz": rate,
             "joints": JOINTS,
             "q": frames,
             "recorded": f"{os.path.basename(cap)} t_unix {t_req:.3f}, end: {why}",
-        }
+        })
+    for name, (peak, dur, n, why, doc) in best.items():
         path = os.path.join(out_dir, name + ".json")
         with open(path, "w") as f:
             json.dump(doc, f, separators=(",", ":"))
-        seen[name] = t_req
-        print(f"{name:14s} {dur:5.1f} s  {len(frames):4d} frames  peak {math.degrees(peak):5.1f} deg"
+            f.write("\n")
+        print(f"{name:14s} {dur:5.1f} s  {n:4d} frames  peak {math.degrees(peak):5.1f} deg"
               f"  ({why}) -> {path}")
 
 
