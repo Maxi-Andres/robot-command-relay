@@ -306,6 +306,10 @@ GESTURE_TRIM_RAD = math.radians(15.0)
 # 2026-12-03: "que lo mantenga hasta que yo lo toque devuelta" (Unitree's own let go after ~19 s).
 # This cap only covers a forgotten one (the app closed with the pose held).
 GESTURE_HOLD_MAX_S = 600.0
+# The way back from a held pose plays at this share of GESTURE_SPEED. At Unitree's own pace the
+# hug's arms came back at ~120 deg/s, threw the torso +4.4 deg forward then -2.3 back, and the
+# robot took a step to catch itself (2026-12-03, "sigue tirando como un loco").
+GESTURE_RETURN_SPEED = _env_clamped("GESTURE_RETURN_SPEED", 0.5, 0.2, 1.0)
 GESTURE_NEAR_RAD = math.radians(3.0)
 # How long /cmd waits for the sender's answer to `take` (it joins DDS and reads the robot once,
 # ~1.5 s): long enough that "not in Walk" comes back as a 409 to the caller, short enough for the
@@ -1955,12 +1959,17 @@ class JointControl:
                 "safe": self.safe is not None, "retreat": self.retreat}
 
 
-def gesture_points(gesture, speed, lead):
+def gesture_points(gesture, speed, lead, hold=None, back=1.0):
     """A gesture's frames as validate_trajectory points: frame 0 at `lead` s (the way there from
-    where the arm is), then one point per frame, time-scaled: t = lead + i / rate_hz / speed."""
+    where the arm is), then one point per frame, time-scaled: t = lead + i / rate_hz / speed.
+    After frame `hold` (a held pose) the frames run at `back` times that pace."""
     rate = gesture["rate_hz"] * speed
-    return [{"t": round(lead + i / rate, 4), "q": dict(zip(ARM_SDK_JOINTS, frame))}
-            for i, frame in enumerate(gesture["frames"])]
+    out, t = [], lead
+    for i, frame in enumerate(gesture["frames"]):
+        if i:
+            t += 1 / rate / (back if hold is not None and i > hold else 1.0)
+        out.append({"t": round(t, 4), "q": dict(zip(ARM_SDK_JOINTS, frame))})
+    return out
 
 
 def gesture_span(frames, pose):
@@ -2228,7 +2237,7 @@ class GesturePlayer:
         frame0 = dict(zip(ARM_SDK_JOINTS, g["frames"][0]))
         far = max(abs(start[j] - v) for j, v in frame0.items())
         lead = max(GESTURE_LEAD_MIN_S, far / GESTURE_LEAD_VEL)
-        pts = gesture_points(g, self.speed, lead)
+        pts = gesture_points(g, self.speed, lead, hold, GESTURE_RETURN_SPEED)
         # And back to where the arms were taken from (Walk's own rest pose), at the lead-in's
         # pace: the recording ends on RUN's rest, ~7 deg off, and the release then left PC1 to
         # yank the arms over that last stretch (2026-12-03, "lo suelta como muy animal").

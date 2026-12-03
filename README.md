@@ -146,6 +146,7 @@ RELAY_TOKEN=... ./relay_server.py              # spawns ./command_sender itself
 | `JOINT_CTL_STALL_FRAC` / `JOINT_CTL_STALL_MS` | `0.3` / `150` | Read by `g1_joint_sender`: a joint pushing over this share of its rated torque (beyond what holding the arm up costs) for this long, short of its command, stops where it is |
 | `JOINT_CTL_FEEDFORWARD` | `1` | Read by `g1_joint_sender`: share (0-1) of the arm's modelled weight sent as torque so the arm does not sag under the kp spring (rule 11 of `joint_ctl_core.hpp`); `0` turns it off |
 | `GESTURE_SPEED` | `1.0` | G1 only: the recorded gestures time-scaled (`t = frame / rate_hz / speed`), clamped 0.1-1.0. Read once at start-up; a gesture too long at this speed (over 60 s) is not offered |
+| `GESTURE_RETURN_SPEED` | `0.5` | G1 only: the way back from a held pose (hug, present...) at this share of `GESTURE_SPEED`, clamped 0.2-1.0. At Unitree's own pace the robot stepped to catch itself (2026-12-03) |
 | `GESTURE_MAX_VEL` | `6.0` | G1 only: rad/s, capped at 6. The most a gesture may ask of a joint between two frames (one that needs more at `GESTURE_SPEED` is skipped at load), and passed to the sender's gesture profile |
 | `GESTURE_MAX_ACC` | `45` | Read by `g1_joint_sender` in the gesture profile only: rad/s², capped at 60 |
 | `GESTURE_STALL_FRAC` | `0.3` | Read by `g1_joint_sender` in the gesture profile only: rule 8's share of the rated torque, 0.1-0.8. **The knob to tune on the robot** if fast arms trip the stall guard on their own inertia |

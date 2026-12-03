@@ -628,3 +628,13 @@ def test_the_hold_gestures_carry_hold_at():
     lib = relay_server.load_gestures(str(REPO / "gestures"), 1.0, 6.0)
     held = {n for n, g in lib.items() if g["hold_at"] is not None}
     assert held == {"hug", "present", "present_right", "x_ray", "reject", "shake_hand"}
+
+
+def test_the_way_back_from_a_held_pose_is_slower():
+    """Catches 2026-12-03: back from the hug at Unitree's pace the robot stepped to catch itself.
+    The frames after hold_at run at `back` times the pace; the ones before are untouched."""
+    g = {"rate_hz": 50.0, "frames": [list(REST)] * 5}
+    pts = relay_server.gesture_points(g, 1.0, 0.3, hold=2, back=0.5)
+    assert [p["t"] for p in pts] == [0.3, 0.32, 0.34, 0.38, 0.42]
+    assert [p["t"] for p in relay_server.gesture_points(g, 1.0, 0.3)] == [0.3, 0.32, 0.34, 0.36,
+                                                                          0.38]
