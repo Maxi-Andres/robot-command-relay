@@ -337,7 +337,10 @@ inline const char* state_name(State s) {
 
 class Controller {
 public:
-    explicit Controller(Config cfg) : cfg_(std::move(cfg)) {}
+    // `hands_hw`: the hands' ports are open in this process (HANDS != 0), so a `profile` with
+    // hands may take them later even when the starting profile had none.
+    explicit Controller(Config cfg, bool hands_hw = true) : cfg_(std::move(cfg)),
+                                                            hands_hw_(hands_hw) {}
 
     State state() const { return state_; }
     bool finished() const { return state_ == State::Done && final_sent_; }
@@ -365,6 +368,33 @@ public:
             }
             begin_release("requested");
             return reply("ok release");
+        }
+        if (verb == "profile") {
+            // Another profile's limits for the rest of this session (2026-12-03: the Joints page
+            // adopting a gesture that holds its pose, and handing it back). Only the limits
+            // change; the arms keep their goals. A profile with hands takes the hands that are
+            // not taken yet, at where their fingers ARE (rule 10: taking never moves a finger);
+            // one without leaves taken hands taken — the gesture keeps what they hold.
+            std::string name;
+            if (!(is >> name)) return reply("err profile needs a name");
+            if (state_ != State::Up && state_ != State::Active)
+                return reply("err not in control");
+            Config next = cfg_;
+            if (!apply_profile(next, name, [](const char* k) { return std::getenv(k); }))
+                return reply("err unknown profile " + name);
+            next.hands = next.hands && hands_hw_;
+            cfg_ = next;
+            touch(now_ms);
+            if (cfg_.hands)
+                for (int h = 0; h < 2; ++h)
+                    if (!hand_taken_[h] && in.hand_ok[h]) {
+                        hand_taken_[h] = true;
+                        hand_dirty_[h] = false;
+                        for (int f = 0; f < HAND_FINGERS; ++f)
+                            hand_origin_[h][f] = hand_goal_[h][f] =
+                                std::min(1000, std::max(0, in.hand_pos[h][f]));
+                    }
+            return reply("ok profile " + name);
         }
         if (verb == "keep_hands") {                        // rule 10: release keeps them as now
             if (state_ != State::Up && state_ != State::Active)
@@ -625,6 +655,7 @@ public:
 
 private:
     Config cfg_;
+    bool hands_hw_ = true;
     State state_ = State::Idle;
     float weight_ = 0.0f;
     float cmd_[N] = {}, goal_[N] = {}, origin_[N] = {}, vel_[N] = {};

@@ -267,6 +267,17 @@ and a gesture's take does not stop the robot. A plain stop — the drive pad's o
 stick, any UDP stop — only stops the walking; **`stop_move` with `{"arms": true}`** (the app's
 e-stop) also ends the gesture (a held one plays its way back first). The Joints page and planners
 keep the old rule: the robot stands while they hold an arm, and any stop hands it back.
+
+**Taking over a held pose from the Joints page** (2026-12-03). While a gesture HOLDS its pose,
+the page's `take` adopts the gesture's own session instead of a 409 (`{"adopted": name}` in the
+answer): no new sender, the arms stay where they are, and the sender switches to the page's
+limits and takes the hands where their fingers are (stdin `profile default`; the gesture's sender
+opens the hand ports for this, but its own profile takes no hand). The page then moves anything,
+the robot may walk. To finish: **`{"op": "return"}`** hands the arms back — the sender goes back
+to the gesture's limits (`profile gesture`, the hands stay taken, holding what they hold), the
+arms go to the held pose at 1 rad/s and the gesture holds again until its button; the page's
+control ends (`state: off`). **`release`** instead lets go of everything (the gesture ends,
+result `released`). The e-stop ends it either way.
 Every other rule of `joint_ctl_core.hpp` holds (Walk only, dead-man, temperature, stall). The
 Joints page's own profile is untouched.
 

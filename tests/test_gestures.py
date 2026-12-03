@@ -379,7 +379,9 @@ def test_a_gesture_plays_in_its_own_session_and_lets_go_at_the_end(rig):
     cur = rig.gestures.status()["current"]
     assert cur["result"] == "success", cur
     lines = _sent(rig)
-    assert lines[0] == "ENV profile=gesture hands=0 vel=6", "the sender's gesture profile"
+    # HANDS not forced to 0 since 2026-12-03: the ports open, the profile takes no hand, and the
+    # Joints page may adopt a held pose and take them (`profile default`).
+    assert lines[0] == "ENV profile=gesture hands=None vel=6", "the sender's gesture profile"
     moves = [ln for ln in lines if ln.startswith("targets")]
     assert len(moves) >= 10 and len(moves[0].split()) == 1 + 2 * len(JOINTS)
     assert lines.index("release") > lines.index(moves[-1]), "released after the last frame"
@@ -667,3 +669,90 @@ def test_the_way_back_from_a_held_pose_is_slower():
     assert [p["t"] for p in pts] == [0.3, 0.32, 0.34, 0.38, 0.42]
     assert [p["t"] for p in relay_server.gesture_points(g, 1.0, 0.3)] == [0.3, 0.32, 0.34, 0.36,
                                                                           0.38]
+
+
+# --------------------------------------------------------------------------- #
+# The Joints page adopting a held pose, 2026-12-03
+# --------------------------------------------------------------------------- #
+def _adopt(rig):
+    assert _post(rig, "/cmd", {"verb": "gesture_hold"})[0] == 200
+    assert _wait(lambda: _state(rig) == "holding")
+    code, out = _post(rig, "/joints/control", {"op": "take"})
+    assert code == 200, out
+    return out
+
+
+def test_the_joints_page_takes_over_a_held_pose(rig):
+    """The user's call: put it in "present", take control from the Joints page, do anything.
+    The page's take gets the gesture's own session — no new sender, the arms where they are —
+    with the page's limits and the hands (`profile default`)."""
+    out = _adopt(rig)
+    assert out["adopted"] == "hold" and out["session"] == rig.gestures.session
+    assert _state(rig) == "adopted"
+    assert "profile default" in _sent(rig)
+    assert _sent(rig).count("take") == 1, "the same sender, not a new one"
+    assert "release" not in _sent(rig)
+    code, _ = _post(rig, "/joints/control", {"op": "target", "session": out["session"],
+                                             "joint": "left_elbow", "q": 0.5})
+    assert code == 200, "the page moves the arm"
+    assert _post(rig, "/cmd", {"verb": "gesture_hold"})[0] == 409, "the button waits its turn"
+    _post(rig, "/joints/control", {"op": "release", "session": out["session"]})
+    assert _wait(lambda: _done(rig))
+
+
+def test_handing_the_arms_back_holds_the_pose_again(rig):
+    """`return`: back to the held pose, held again with the gesture's limits; the page's control
+    is over (state off). Pressing the gesture then ends it as always."""
+    out = _adopt(rig)
+    code, back = _post(rig, "/joints/control", {"op": "return", "session": out["session"]})
+    assert code == 200 and back["state"] == "off"
+    assert _wait(lambda: _state(rig) == "holding")
+    assert "profile gesture" in _sent(rig)
+    assert "release" not in _sent(rig)
+    held = [ln for ln in _sent(rig) if ln.startswith("targets")][-1]
+    assert float(held.split()[held.split().index("left_elbow") + 1]) == \
+        pytest.approx(REST[4] + 0.5, abs=0.02), "at the held pose again"
+    assert _post(rig, "/cmd", {"verb": "gesture_hold"})[0] == 200
+    assert _wait(lambda: _done(rig))
+    assert rig.gestures.status()["current"]["result"] == "success"
+    assert _sent(rig).count("release") == 1
+
+
+def test_letting_go_from_the_page_ends_the_gesture(rig):
+    """`release` from the page lets go of everything: the sender ramps down once, the gesture is
+    over ("released") and does not try to release a second time."""
+    out = _adopt(rig)
+    assert _post(rig, "/joints/control", {"op": "release", "session": out["session"]})[0] == 200
+    assert _wait(lambda: _done(rig))
+    cur = rig.gestures.status()["current"]
+    assert cur["result"] == "released"
+    assert _sent(rig).count("release") == 1
+    assert _wait(lambda: not rig.joint_control.busy())
+
+
+def test_return_needs_the_adopted_session(rig):
+    out = _adopt(rig)
+    assert _post(rig, "/joints/control", {"op": "return", "session": "nope"})[0] == 409
+    _post(rig, "/joints/control", {"op": "release", "session": out["session"]})
+    assert _wait(lambda: _done(rig))
+
+
+def test_a_page_take_while_a_gesture_moves_is_still_refused(rig):
+    """Only a HELD pose is handed over: mid-motion the page waits, as before."""
+    assert _post(rig, "/cmd", {"verb": "gesture_long_wave"})[0] == 200
+    assert _wait(lambda: _state(rig) == "moving")
+    assert _post(rig, "/joints/control", {"op": "take"})[0] == 409
+    _post(rig, "/cmd", {"verb": "stop_move", "arms": True})
+    assert _wait(lambda: _done(rig))
+
+
+def test_the_e_stop_ends_an_adopted_gesture_and_a_plain_stop_does_not(rig):
+    out = _adopt(rig)
+    assert _post(rig, "/cmd", {"verb": "stop_move"})[0] == 200
+    time.sleep(0.2)
+    assert _state(rig) == "adopted", "letting go of the stick: the page keeps the arms"
+    assert _post(rig, "/cmd", {"verb": "stop_move", "arms": True})[0] == 200
+    assert _wait(lambda: _done(rig))
+    assert rig.gestures.status()["current"]["result"] == "cancelled"
+    assert _sent(rig).count("release") == 1
+    assert out["session"]

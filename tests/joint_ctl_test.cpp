@@ -781,6 +781,33 @@ int main() {
         check(starts(nh.handle("hand left 1 500", 1, in), "err left hand not available") &&
                   !nh.hand_taken(0) && !nh.hand_taken(1),
               "gesture profile: no hand is taken even when both answer");
+
+        // 2026-12-03: the Joints page adopts a gesture holding its pose (`profile default`),
+        // and may hand it back (`profile gesture`). Taking the hands moves no finger; handing
+        // back keeps them taken (the gesture keeps what they hold); the arms keep their goals.
+        Controller ad{g};
+        Inputs hi = standing();
+        hi.hand_ok[0] = hi.hand_ok[1] = true;
+        hi.hand_pos[0][1] = 420;
+        ad.handle("take", 0, hi);
+        ad.handle("target left_elbow 1.0", 1, hi);
+        const float goal_before = ad.goal(L_ELBOW_ARM);
+        check(starts(ad.handle("profile default", 2, hi), "ok profile default") &&
+                  ad.hand_taken(0) && ad.hand_taken(1) && ad.hand_goal(0, 1) == 420 &&
+                  std::fabs(ad.goal(L_ELBOW_ARM) - goal_before) < 1e-6f,
+              "profile default mid-session: hands taken where the fingers are, arm goals kept");
+        check(starts(ad.handle("hand left 1 900", 3, hi), "ok hand left 1 900"),
+              "... and then a finger moves");
+        check(starts(ad.handle("profile gesture", 4, hi), "ok profile gesture") &&
+                  ad.hand_taken(0) && ad.hand_goal(0, 1) == 900,
+              "profile gesture back: the hands stay taken, holding what they hold");
+        check(starts(ad.handle("profile nope", 5, hi), "err unknown profile"),
+              "an unknown profile is refused");
+        Controller nohw{g, false};
+        nohw.handle("take", 0, hi);
+        nohw.handle("profile default", 1, hi);
+        check(!nohw.hand_taken(0) && !nohw.hand_taken(1),
+              "HANDS=0 (ports closed): profile default takes no hand");
     }
     std::printf(failures ? "FAILED: %d\n" : "PASS\n", failures);
     return failures ? 1 : 0;

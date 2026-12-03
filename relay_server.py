@@ -1561,6 +1561,7 @@ class JointControl:
         # Called with the reason by release_all before it releases: a gesture still starting
         # (no session yet) must not go on to take the arms after a stop.
         self.on_release_all = None
+        self.on_adopt = None              # GesturePlayer.adopt: the page taking over a held pose
 
     def alive(self):
         """True while a session's sender runs: it holds (or is handing back) the arms."""
@@ -1638,12 +1639,25 @@ class JointControl:
                "grasp": dict(self.grasp)}
         return (200 if ok else code_err), out
 
+    def set_profile(self, session, profile):
+        """The sender's reply to `profile <name>` in `session` (GesturePlayer's adopt/resume)."""
+        with self.lock:
+            if not self.alive() or self.session is None or self.session != session:
+                return "err no control session"
+            return self._send(f"profile {profile}")
+
     def take(self, safe=None, profile="default"):
         """Spawn the sender and take the arms. `profile` picks its speed limits (PROFILES in
         joint_ctl_core.hpp): "default" for the Joints page and planners, "gesture" for the
-        relay's own replay of a recorded arm action (GesturePlayer)."""
+        relay's own replay of a recorded arm action (GesturePlayer). The page's take while a
+        gesture holds its pose adopts that gesture's session instead (on_adopt)."""
         if profile not in ("default", "gesture"):
             return 400, {"ok": False, "error": f"unknown profile {profile!r}"}
+        hook = self.on_adopt
+        if profile == "default" and safe is None and hook is not None:
+            adopted = hook()
+            if adopted is not None:
+                return adopted
         try:
             safe = validate_safe_pose(safe, set(JOINT_CTL_ALLOW))
         except ValueError as exc:
@@ -1667,7 +1681,9 @@ class JointControl:
             # the Joints page run at a gesture's speed.
             env = dict(os.environ, JOINT_CTL_PROFILE=profile)
             if profile == "gesture":
-                env.update(GESTURE_MAX_VEL=f"{GESTURE_MAX_VEL:g}", HANDS="0")
+                # The hands' ports open (HANDS as relay.env says), none taken by the profile: the
+                # Joints page may adopt a held pose and take them then (`profile default`).
+                env.update(GESTURE_MAX_VEL=f"{GESTURE_MAX_VEL:g}")
             try:
                 self.proc = subprocess.Popen(self.argv, stdin=subprocess.PIPE,
                                              stdout=subprocess.PIPE, text=True, bufsize=1,
@@ -2109,15 +2125,21 @@ class GesturePlayer:
         self.max_vel = GESTURE_MAX_VEL if max_vel is None else max_vel
         self.walk = walk
         self.lock = threading.Lock()
-        # {name, state: starting | moving | holding | releasing | done, t, duration, lead_s, speed,
-        #  result: success | uncertain | failure | cancelled | refused, reason}
+        # {name, state: starting | moving | holding | adopted | releasing | done, t, duration,
+        #  lead_s, speed,
+        #  result: success | uncertain | failure | cancelled | refused | released, reason}
         self.current = None
         self.traj = None
         self.session = None
         self.cancelled = threading.Event()
         self.cancel_reason = None
         self.thread = None
+        # The Joints page taking over a held pose (adopt) and handing it back (resume).
+        self.adopt_req = threading.Event()
+        self.resume_req = threading.Event()
+        self.adopted = threading.Event()
         ctl.on_release_all = self.cancel
+        ctl.on_adopt = self.adopt
 
     def verbs(self):
         return {GESTURE_PREFIX + name for name in self.library}
@@ -2145,6 +2167,9 @@ class GesturePlayer:
                                      "gesture": name, "state": "moving"}
                     return 409, {"ok": False, "reply": f"err gesture {cur['name']} is holding "
                                  "its pose: press it again to end it"}
+                if cur["state"] == "adopted":
+                    return 409, {"ok": False, "reply": f"err gesture {cur['name']} is under the "
+                                 "Joints page's control: hand it back or let go there first"}
                 return 409, {"ok": False,
                              "reply": f"err gesture {self.current['name']} is playing"}
             if self.ctl.busy():
@@ -2172,6 +2197,41 @@ class GesturePlayer:
                      "reply": f"ok gesture {name} {g['duration']:.1f} s at {self.speed:.0%}",
                      "gesture": name, "duration": g["duration"], "speed": self.speed,
                      "state": cur["state"]}
+
+    def adopt(self):
+        """The Joints page's `take` while a gesture HOLDS its pose: (code, answer) as a take's,
+        with the gesture's own session — the arms stay where they are, the sender switches to
+        the page's limits and takes the hands where they are (`profile default`). None when no
+        gesture holds. The user's call, 2026-12-03: put it in "present", take control, do
+        anything, then hand it back to the pose or let go of everything."""
+        with self.lock:
+            cur, traj = self.current, self.traj
+            if cur is None or cur["state"] != "holding" or traj is None:
+                return None
+            self.adopt_req.set()
+        if not self.adopted.wait(2.0):
+            self.adopt_req.clear()
+            return 409, {"ok": False, "error": "the gesture did not hand its pose over"}
+        reply = self.ctl.set_profile(self.session, "default")
+        code, out = self.ctl._answer(reply)
+        if code != 200:
+            return code, out
+        log(f"gesture {cur['name']}: the Joints page took its pose over ({reply})")
+        out.update(session=self.session, allowed=JOINT_CTL_ALLOW, excursion=JOINT_CTL_EXCURSION,
+                   margin=JOINT_CTL_MARGIN, safe=False, adopted=cur["name"])
+        return 200, out
+
+    def resume(self, session):
+        """The Joints page's `return`: the arms go back to the held pose and the gesture holds
+        it again (the hands keep what they hold). The page's control ends: state "off"."""
+        with self.lock:
+            cur = self.current
+            if cur is None or cur["state"] != "adopted" or self.session is None or \
+                    not isinstance(session, str) or not hmac.compare_digest(session, self.session):
+                return 409, {"ok": False, "error": "no gesture to hand the arms back to"}
+            self.resume_req.set()
+        return 200, {"ok": True, "reply": f"ok back to {cur['name']}", "state": "off", "w": 0.0,
+                     "returned": cur["name"]}
 
     def cancel(self, why):
         """Stop a playing gesture; its thread releases the arms. Called by release_all."""
@@ -2249,33 +2309,62 @@ class GesturePlayer:
         hold = g.get("hold_at")
         hold = hold - i0 if hold is not None and i0 < hold < i1 else None
         g = dict(g, frames=g["frames"][i0:i1 + 1])
-        frame0 = dict(zip(ARM_SDK_JOINTS, g["frames"][0]))
-        far = max(abs(start[j] - v) for j, v in frame0.items())
+        self._set(duration=round((len(g["frames"]) - 1) / g["rate_hz"] / self.speed, 2))
+        frames, here, end_pose, hold0 = g["frames"], start, start, hold
+        while True:
+            traj, lead = self._plan(g, frames, hold, here, end_pose)
+            if traj is None:
+                return "failure", lead
+            with self.lock:
+                self.current.update(state="moving", lead_s=round(lead, 2))
+                self.traj = traj
+            if not self.ctl.run_trajectory(self.session, traj):
+                return "failure", "the session ended before the gesture started"
+            self._watch(g, traj)
+            if not self.adopt_req.is_set():
+                break
+            # The Joints page has the arms (adopt): wait for it to hand them back or let go.
+            result = self._adopted(g)
+            if result is not None:
+                return result
+            # Handed back: from wherever the page left the arms, to the held pose, and hold.
+            here = self.ctl.measured()
+            if here is None:
+                return "failure", "no measured arm pose after the Joints page"
+            frames, hold = g["frames"][hold0:], 0
+        if traj.state == "cancelled" and self.cancel_reason:
+            return "cancelled", self.cancel_reason
+        return traj.state, traj.reason
+
+    def _plan(self, g, frames, hold, here, end_pose):
+        """(Trajectory, lead) for `frames` from the measured pose `here`: the lead-in to the
+        first frame, the frames (the way back after `hold` slower), then back to `end_pose`
+        (where the arms were taken from). (None, why) when it does not validate."""
+        frame0 = dict(zip(ARM_SDK_JOINTS, frames[0]))
+        far = max(abs(here[j] - v) for j, v in frame0.items())
         lead = max(GESTURE_LEAD_MIN_S, far / GESTURE_LEAD_VEL)
-        pts = gesture_points(g, self.speed, lead, hold, GESTURE_RETURN_SPEED)
+        pts = gesture_points(dict(g, frames=frames), self.speed, lead, hold,
+                             GESTURE_RETURN_SPEED)
         # And back to where the arms were taken from (Walk's own rest pose), at the lead-in's
         # pace: the recording ends on RUN's rest, ~7 deg off, and the release then left PC1 to
         # yank the arms over that last stretch (2026-12-03, "lo suelta como muy animal").
-        back = max(abs(start[j] - v) for j, v in pts[-1]["q"].items())
+        back = max(abs(end_pose[j] - v) for j, v in pts[-1]["q"].items())
         pts.append({"t": round(pts[-1]["t"] + max(GESTURE_LEAD_MIN_S, back / GESTURE_LEAD_VEL), 4),
-                    "q": {j: start[j] for j in ARM_SDK_JOINTS}})
+                    "q": {j: end_pose[j] for j in ARM_SDK_JOINTS}})
         try:
-            plan = validate_trajectory(pts, set(JOINT_CTL_ALLOW), start, self.max_vel)
+            plan = validate_trajectory(pts, set(JOINT_CTL_ALLOW), here, self.max_vel)
         except ValueError as exc:
-            return "failure", str(exc)
+            return None, str(exc)
         hold_t = None if hold is None else lead + hold / (g["rate_hz"] * self.speed)
-        traj = Trajectory(self.ctl, plan, start=start, measured=self.ctl.measured,
-                          hz=g["rate_hz"], hold_t=hold_t)
-        with self.lock:
-            self.current.update(state="moving", lead_s=round(lead, 2), duration=round(
-                (len(g["frames"]) - 1) / g["rate_hz"] / self.speed, 2))
-            self.traj = traj
-        if not self.ctl.run_trajectory(self.session, traj):
-            return "failure", "the session ended before the gesture started"
+        return Trajectory(self.ctl, plan, start=here, measured=self.ctl.measured,
+                          hz=g["rate_hz"], hold_t=hold_t), lead
+
+    def _watch(self, g, traj):
+        """Until the trajectory ends: the cancel, the hold's state and cap, the adoption."""
         held_since = None
         while traj.thread.is_alive():
-            if self.cancelled.is_set():
-                traj.cancelled.set()
+            if self.cancelled.is_set() or self.adopt_req.is_set():
+                traj.cancelled.set()        # freeze where the arm is
             if traj.holding and held_since is None:
                 held_since = time.monotonic()
                 self._set(state="holding")
@@ -2286,9 +2375,29 @@ class GesturePlayer:
                     self.current["state"] == "holding":
                 self._set(state="moving")
             traj.thread.join(0.1)
-        if traj.state == "cancelled" and self.cancel_reason:
-            return "cancelled", self.cancel_reason
-        return traj.state, traj.reason
+
+    def _adopted(self, g):
+        """While the Joints page holds the gesture's session. None once it hands the arms back
+        (`return`); (result, reason) when the gesture is over: the page let go, or a stop."""
+        self._set(state="adopted")
+        self.adopted.set()
+        try:
+            while True:
+                if self.cancelled.is_set():
+                    return "cancelled", self.cancel_reason
+                if not self.ctl.alive() or self.ctl.session != self.session:
+                    self.session = None                 # the page's release already let go
+                    return "released", "let go from the Joints page"
+                if self.resume_req.is_set():
+                    break
+                time.sleep(0.05)
+        finally:
+            self.adopted.clear()
+        self.adopt_req.clear()
+        self.resume_req.clear()
+        reply = self.ctl.set_profile(self.session, "gesture")
+        log(f"gesture {g['name']}: back from the Joints page ({reply})")
+        return None
 
     def status(self):
         with self.lock:
@@ -3712,6 +3821,11 @@ class Handler(BaseHTTPRequestHandler):
           {"op": "open", "session", "side"}
           {"op": "keep_hands", "session"}                   (the release leaves the hands as they
                                                              are now, not as they were at take)
+          {"op": "return", "session"}                       (a take while a gesture HOLDS its pose
+                                                             adopts it — {"adopted": name}; this
+                                                             hands the arms back: the gesture goes
+                                                             to its pose again and holds; "release"
+                                                             instead lets go of everything)
           Every answer carries {"grasp": {"left"|"right": {state: closing | held | empty |
           uncertain, forces: [5 x N or null]} | null}} (rule 12 of joint_ctl_core.hpp).
           Every answer in a session with a trajectory carries {"trajectory": {state, reason,
@@ -3747,6 +3861,12 @@ class Handler(BaseHTTPRequestHandler):
         if op == "take":
             code, out = ctl.take(body.get("safe"))
             audit(src, "joints-control", "take", out.get("reply") or out.get("error", "-"))
+        elif op == "return":
+            # Hand an adopted gesture's arms back to it: back to its held pose, and it holds.
+            gestures = getattr(self.server, "gestures", None)
+            code, out = (gestures.resume(body.get("session")) if gestures is not None else
+                         (409, {"ok": False, "error": "no gesture to hand the arms back to"}))
+            audit(src, "joints-control", "return", out.get("reply") or out.get("error", "-"))
         else:
             pos = body.get("force") if op == "grasp" else body.get("pos")
             code, out = ctl.op(body.get("session"), op, body.get("joint"), body.get("q"),

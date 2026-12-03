@@ -23,7 +23,8 @@
 //                       profile's (PROFILES in joint_ctl_core.hpp): `gesture` reads
 //                       GESTURE_MAX_VEL (6.0, cap 6), GESTURE_MAX_ACC (45, cap 60) and
 //                       GESTURE_STALL_FRAC (0.3, 0.1-0.8) instead of the three JOINT_CTL_ ones,
-//                       ramps the weight in 1 s and never touches the hands.   (default)
+//                       ramps the weight in 0.3 s, out in 1 s, and takes no hand. (default)
+//                       Switchable in a session with the stdin line `profile <name>`.
 //   JOINT_CTL_ALLOW     joints that accept a target, comma-separated  (every arm joint + waist yaw)
 //   JOINT_CTL_FSM_OK    FSM ids control may start and stay in         (500,501)
 //   JOINT_CTL_MAX_VEL   rad/s (capped at 1.0)                         (0.5)
@@ -34,7 +35,7 @@
 //   JOINT_CTL_FEEDFORWARD  share of the arm's modelled weight sent as torque; 0 = off (1, capped at 1)
 //   JOINT_CTL_DEADMAN_MS / JOINT_CTL_RELEASE_MS                        (1000 / 5000)
 //   HAND_SPEED          finger speed, of the hand's 1..1000 (capped at 600)  (300)
-//   HANDS               0 = leave the hands alone                     (1)
+//   HANDS               0 = leave the hands alone, ports closed       (1)
 //   GRASP_FORCE_N / GRASP_MS  rule 12: fingertip newtons that count as touching, and how long
 //                       a grasp may take to decide                   (1.0 / 4000)
 //   GRASP_CURRENT_MA    ... the squeeze on a held object, mA (capped at 450)       (250)
@@ -144,7 +145,10 @@ int main() {
         std::cerr << "[g1-joint-sender] unknown JOINT_CTL_PROFILE: " << profile << std::endl;
         return 2;
     }
-    if (std::string(env_s("HANDS", "1")) == "0") cfg.hands = false;   // can only turn them off
+    // HANDS=0: the hands' ports are not even opened. Otherwise they are, whatever the profile:
+    // a gesture (no hands) can be adopted by the Joints page (`profile default`), which takes them.
+    const bool hands_hw = std::string(env_s("HANDS", "1")) != "0";
+    if (!hands_hw) cfg.hands = false;                               // can only turn them off
     cfg.stall_ms = static_cast<long>(env_f("JOINT_CTL_STALL_MS", 150, 50, 1000));
     cfg.max_excursion = env_f("JOINT_CTL_EXCURSION", 0.0f, 0.0f, 6.3f);
     cfg.deadman_ms = static_cast<long>(env_f("JOINT_CTL_DEADMAN_MS", 1000, 200, 5000));
@@ -164,7 +168,7 @@ int main() {
               << "s release=" << cfg.release_s << "s hands=" << cfg.hands << std::endl;
 
     Shared sh;
-    jointctl::Controller ctl(cfg);
+    jointctl::Controller ctl(cfg, hands_hw);
     ChannelPublisherPtr<LowCmd> pub;
     ChannelSubscriberPtr<LowState> sub;
     std::shared_ptr<g1::LocoClient> loco;
@@ -238,7 +242,7 @@ int main() {
     // The hands: found once, then read (and, inside a session, written) by a thread of their own
     // so a slow or missing hand never delays the arms' 200 Hz loop.
     std::unique_ptr<brainco::Port> hand_port[2];
-    if (cfg.hands) {
+    if (hands_hw) {
         hand_port[0] = brainco::find_hand(brainco::LEFT_ID);
         hand_port[1] = brainco::find_hand(brainco::RIGHT_ID,
                                           hand_port[0] ? hand_port[0]->path() : "");
