@@ -32,7 +32,7 @@
 //      The browser only names targets, it never sets the pace.
 //   6. DEAD-MAN. No message for deadman_ms: the target is frozen where the arm is. None for
 //      release_ms: control is released.
-//   7. RELEASE IS A RAMP TOO. The weight falls 1 -> 0 over ramp_s while holding position, so
+//   7. RELEASE IS A RAMP TOO. The weight falls 1 -> 0 over release_s while holding position, so
 //      PC1 takes the arm back to its own pose smoothly. `release`, EOF on stdin (the relay died),
 //      the dead-man, a lost state, rules 1 and 9 all end this way. Then the process is finished.
 //   8. NO PUSHING INTO THINGS. The URDF range does not know about the robot's own body: an arm
@@ -184,7 +184,8 @@ struct Config {
     std::set<int> fsm_ok{500, 501};   // Walk with the waist locked / free (g1_command_sender)
     float max_vel = 0.5f;             // rad/s, Unitree's example
     float max_acc = 2.0f;             // rad/s²: 0 -> max_vel in 0.25 s
-    float ramp_s = 2.0f;              // weight 0 -> 1 and back
+    float ramp_s = 2.0f;              // weight 0 -> 1 (the take)
+    float release_s = 2.0f;           // weight 1 -> 0 (the release)
     float max_excursion = 0.0f;       // rad from where the joint was taken; 0 = no such limit
     float margin = 0.05f;             // rad inside the URDF range
     float kp = 60.0f, kd = 1.5f;      // Unitree's example
@@ -233,6 +234,9 @@ struct Config {
 //             relay trims the recording to the frame nearest it) and holds that pose while the
 //             weight comes in, so there is nothing for the hand-over to blend. It was 1 s until
 //             2026-12-03, when the user found the arms slow to start: press to motion was ~1.6 s.
+//             The RELEASE is 1 s: at 0.3 (the same ramp, until 2026-12-03) PC1 yanked the arms
+//             the last few degrees to its own pose — "lo suelta como muy animal". The relay also
+//             ends each gesture on the pose the arms were taken from, so there is little left.
 //             No hands: the recordings have no fingers, and a gesture must never move them.
 //             STALL (rule 8) is the knob to tune on the robot: fast arms carry inertial torque
 //             that the gravity model does not, and may read as pushing. GESTURE_STALL_FRAC starts
@@ -248,16 +252,16 @@ struct Profile {
     float acc, acc_cap;               // rad/s²
     const char* stall_env;
     float stall;                      // rule 8's share of the rated effort (cap: STALL_FRAC_MAX)
-    float ramp_s;
+    float ramp_s, release_s;
     bool hands;
 };
 constexpr float VEL_MIN = 0.05f, ACC_MIN = 0.2f;
 constexpr float STALL_FRAC_MIN = 0.1f, STALL_FRAC_MAX = 0.8f;
 constexpr Profile PROFILES[] = {
     {"default", "JOINT_CTL_MAX_VEL", 0.5f, 1.0f, "JOINT_CTL_MAX_ACC", 2.0f, 10.0f,
-     "JOINT_CTL_STALL_FRAC", 0.3f, 2.0f, true},
+     "JOINT_CTL_STALL_FRAC", 0.3f, 2.0f, 2.0f, true},
     {"gesture", "GESTURE_MAX_VEL", 6.0f, 6.0f, "GESTURE_MAX_ACC", 45.0f, 60.0f,
-     "GESTURE_STALL_FRAC", 0.3f, 0.3f, false},
+     "GESTURE_STALL_FRAC", 0.3f, 0.3f, 1.0f, false},
 };
 
 // An env value as a number in [lo, hi]; unset, empty or not a number = `d`.
@@ -277,6 +281,7 @@ bool apply_profile(Config& cfg, const std::string& name, Env env) {
         cfg.max_acc = parse_clamped(env(p.acc_env), p.acc, ACC_MIN, p.acc_cap);
         cfg.stall_frac = parse_clamped(env(p.stall_env), p.stall, STALL_FRAC_MIN, STALL_FRAC_MAX);
         cfg.ramp_s = p.ramp_s;
+        cfg.release_s = p.release_s;
         cfg.hands = p.hands;
         return true;
     }
@@ -599,6 +604,7 @@ public:
         feedforward(in);
 
         const float dw = cfg_.ramp_s > 0 ? dt / cfg_.ramp_s : 1.0f;
+        const float dw_down = cfg_.release_s > 0 ? dt / cfg_.release_s : 1.0f;
         if (state_ == State::Up) {
             weight_ = std::min(1.0f, weight_ + dw);
             if (weight_ >= 1.0f) {
@@ -606,7 +612,7 @@ public:
                 ev.push_back("state active");
             }
         } else if (state_ == State::Down) {
-            weight_ = std::max(0.0f, weight_ - dw);
+            weight_ = std::max(0.0f, weight_ - dw_down);
             if (weight_ <= 0.0f) {
                 state_ = State::Done;
                 final_sent_ = true;             // this tick IS the weight-0 message

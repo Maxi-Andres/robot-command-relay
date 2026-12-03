@@ -2228,9 +2228,15 @@ class GesturePlayer:
         frame0 = dict(zip(ARM_SDK_JOINTS, g["frames"][0]))
         far = max(abs(start[j] - v) for j, v in frame0.items())
         lead = max(GESTURE_LEAD_MIN_S, far / GESTURE_LEAD_VEL)
+        pts = gesture_points(g, self.speed, lead)
+        # And back to where the arms were taken from (Walk's own rest pose), at the lead-in's
+        # pace: the recording ends on RUN's rest, ~7 deg off, and the release then left PC1 to
+        # yank the arms over that last stretch (2026-12-03, "lo suelta como muy animal").
+        back = max(abs(start[j] - v) for j, v in pts[-1]["q"].items())
+        pts.append({"t": round(pts[-1]["t"] + max(GESTURE_LEAD_MIN_S, back / GESTURE_LEAD_VEL), 4),
+                    "q": {j: start[j] for j in ARM_SDK_JOINTS}})
         try:
-            plan = validate_trajectory(gesture_points(g, self.speed, lead), set(JOINT_CTL_ALLOW),
-                                       start, self.max_vel)
+            plan = validate_trajectory(pts, set(JOINT_CTL_ALLOW), start, self.max_vel)
         except ValueError as exc:
             return "failure", str(exc)
         hold_t = None if hold is None else lead + hold / (g["rate_hz"] * self.speed)

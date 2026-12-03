@@ -161,7 +161,7 @@ int main() {
               << " stall=" << cfg.stall_frac << "/" << cfg.stall_ms << "ms excursion="
               << cfg.max_excursion << " deadman=" << cfg.deadman_ms << "/" << cfg.release_ms
               << "ms feedforward=" << cfg.ff_gain << " ramp=" << cfg.ramp_s
-              << "s hands=" << cfg.hands << std::endl;
+              << "s release=" << cfg.release_s << "s hands=" << cfg.hands << std::endl;
 
     Shared sh;
     jointctl::Controller ctl(cfg);

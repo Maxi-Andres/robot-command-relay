@@ -587,8 +587,8 @@ def test_a_held_gesture_keeps_its_pose_until_pressed_again(rig):
     lines = _sent(rig)
     last = [ln for ln in lines if ln.startswith("targets")][-1]
     elbow = float(last.split()[last.split().index("left_elbow") + 1])
-    # Within GESTURE_NEAR_RAD of rest: gesture_span ends at the first frame that near.
-    assert elbow == pytest.approx(REST[4], abs=0.06), "it went back before letting go"
+    # Exactly where it was taken from: the release must have nothing left to move (2026-12-03).
+    assert elbow == pytest.approx(REST[4], abs=1e-3), "it went back before letting go"
     assert lines.index("release") > lines.index(last)
 
 
@@ -601,7 +601,7 @@ def test_a_stop_while_holding_plays_the_way_back(rig):
     assert rig.gestures.status()["current"]["result"] == "success"
     last = [ln for ln in _sent(rig) if ln.startswith("targets")][-1]
     assert float(last.split()[last.split().index("left_elbow") + 1]) == \
-        pytest.approx(REST[4], abs=0.06)
+        pytest.approx(REST[4], abs=1e-3)
     assert "release" in _sent(rig)
 
 

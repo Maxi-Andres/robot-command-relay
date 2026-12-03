@@ -242,7 +242,7 @@ it) and the relay replays it through `rt/arm_sdk`, PC1 keeping the legs.
 Each gesture is a joint-control session of its own (`GesturePlayer` in `relay_server.py`): the
 relay spawns `g1_joint_sender` with `JOINT_CTL_PROFILE=gesture` — the recording's speed (6 rad/s,
 45 rad/s² by default, capped at 6 and 60; the fastest recording, high_wave, needs 5.45 rad/s and
-~44 rad/s² over 100 ms at full speed), its own stall share, a 0.3 s weight ramp and **no hands** —
+~44 rad/s² over 100 ms at full speed), its own stall share, a 0.3 s weight ramp in and 1 s out, and **no hands** —
 waits for the weight to be in, moves from the measured pose to the first frame at 1 rad/s (at
 least 0.3 s), feeds the frames at the recording's 50 Hz time-scaled by `GESTURE_SPEED`, and
 releases. It does not play the recording whole: each one opens with Unitree's arms going from

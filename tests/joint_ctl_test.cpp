@@ -703,7 +703,7 @@ int main() {
         Config d;
         check(apply_profile(d, "default", FakeEnv{}) && near(d.max_vel, 0.5f) &&
                   near(d.max_acc, 2.0f) && near(d.stall_frac, 0.3f) && near(d.ramp_s, 2.0f) &&
-                  d.hands,
+                  near(d.release_s, 2.0f) && d.hands,
               "default profile, nothing set: exactly the limits of before profiles");
         Config dc;
         apply_profile(dc, "default", FakeEnv{{{"JOINT_CTL_MAX_VEL", "6"},
@@ -719,8 +719,8 @@ int main() {
         Config g;
         check(apply_profile(g, "gesture", FakeEnv{}) && near(g.max_vel, 6.0f) &&
                   near(g.max_acc, 45.0f) && near(g.stall_frac, 0.3f) && near(g.ramp_s, 0.3f) &&
-                  !g.hands,
-              "gesture profile, nothing set: 6 rad/s, 45 rad/s², stall 0.3, 0.3 s ramp, no hands");
+                  near(g.release_s, 1.0f) && !g.hands,
+              "gesture profile, nothing set: 6 rad/s, 45 rad/s², stall 0.3, 0.3 s take, 1 s release, no hands");
         Config gc;
         apply_profile(gc, "gesture", FakeEnv{{{"GESTURE_MAX_VEL", "50"},
                                               {"GESTURE_MAX_ACC", "1000"},
