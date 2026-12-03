@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import re
 import sys
 import textwrap
@@ -520,3 +521,20 @@ def test_the_joints_page_never_inherits_the_gesture_profile(rig, monkeypatch):
     monkeypatch.setenv("JOINT_CTL_PROFILE", "gesture")
     assert rig.joint_control.take()[0] == 200
     assert _sent(rig)[0].startswith("ENV profile=default ")
+
+
+def test_the_span_skips_the_way_from_runs_rest_pose():
+    """Catches the 2026-12-03 wiggle: a recording opens with the arms going from Run's rest pose
+    (elbows 47 deg) to where the action starts (56, Walk's rest) and closes with the way back.
+    Played whole from Walk the arms went to Run's rest and back first. It must start and end at
+    the frames nearest the arm's own pose, and keep the motion proper whole."""
+    run_rest, walk_rest = list(REST), list(REST)
+    walk_rest[4] += math.radians(9)
+    out = list(REST)
+    out[4] += math.radians(60)
+    frames = [run_rest] * 5 + [walk_rest] * 5 + [out] * 5 + [walk_rest] * 5 + [run_rest] * 5
+    i0, i1 = relay_server.gesture_span(frames, walk_rest)
+    assert frames[i0] == walk_rest and frames[i1] == walk_rest
+    assert i0 < 10 and i1 >= 15, "the motion proper is kept"
+    still = [list(REST)] * 10
+    assert relay_server.gesture_span(still, walk_rest) == (0, 9), "a small one plays whole"

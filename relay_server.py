@@ -281,18 +281,25 @@ def _env_clamped(name, default, lo, hi):
 # (JOINT_CTL_PROFILE, PROFILES in src/joint_ctl_core.hpp): the recording's speed, no hands.
 GESTURE_DIR = os.environ.get("GESTURE_DIR") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "gestures")
-# The recording time-scaled: t = frame / rate_hz / speed. The plan: 0.5, then 0.75, then 1.0,
-# measuring the torso's tilt each time — only this line of relay.env changes between them.
-GESTURE_SPEED = _env_clamped("GESTURE_SPEED", 0.5, 0.1, 1.0)
+# The recording time-scaled: t = frame / rate_hz / speed. 1.0 = Unitree's own pace: at 0.5
+# (2026-12-03) the hug took ~10 s against Unitree's 3.5 and the user wanted them the same; the
+# torso leaned at most +3.5 deg (forward) at 0.5, Unitree's own high wave in Run -2.4.
+GESTURE_SPEED = _env_clamped("GESTURE_SPEED", 1.0, 0.1, 1.0)
 # rad/s: passed to the sender (its gesture profile caps it at 6.0, the same as here) and the
 # most a gesture may ask between two frames; one that needs more at GESTURE_SPEED is skipped at
 # load. The recordings peak at 5.45 rad/s (high_wave), 2-3.8 for the rest.
 GESTURE_MAX_VEL = _env_clamped("GESTURE_MAX_VEL", 6.0, 0.05, 6.0)
 GESTURE_MAX_VEL_CAP = 6.0          # mirror of the sender's cap, tests/test_gestures.py reads both
-# From where the arm IS to frame 0 (the recording's rest pose; Walk's own rest is near it) at
-# this pace, and never in less than GESTURE_LEAD_MIN_S: the one segment no recording covers.
-GESTURE_LEAD_VEL = 0.5
-GESTURE_LEAD_MIN_S = 1.0
+# From where the arm IS to the gesture's first frame (gesture_span) at this pace, and never in
+# less than GESTURE_LEAD_MIN_S: the one segment no recording covers. Was 0.5 rad/s and 1 s to
+# frame 0: with Run's rest pose (elbows 47 deg) 9 deg from Walk's (56) the arms went there and
+# back before anything happened — the "wiggle" the user saw on 2026-12-03.
+GESTURE_LEAD_VEL = 1.0
+GESTURE_LEAD_MIN_S = 0.3
+# The gesture proper starts once a joint is this far from the recording's first frame, and ends
+# once every joint is within it of the last one; before and after is the recording's own way
+# from and back to Run's rest pose, which gesture_span trims to the frame nearest the arm.
+GESTURE_TRIM_RAD = math.radians(15.0)
 # How long /cmd waits for the sender's answer to `take` (it joins DDS and reads the robot once,
 # ~1.5 s): long enough that "not in Walk" comes back as a 409 to the caller, short enough for the
 # executor's 4 s timeout. The gesture itself never holds the HTTP call.
@@ -1937,6 +1944,28 @@ def gesture_points(gesture, speed, lead):
             for i, frame in enumerate(gesture["frames"])]
 
 
+def gesture_span(frames, pose):
+    """(i0, i1): the frames to play for an arm at `pose` (one angle per ARM_SDK_JOINTS).
+
+    A recording opens with the arms going from Run's rest pose to where Unitree's action starts
+    (which is near Walk's rest pose) and closes with the way back. Played from Walk that is the
+    arms going to Run's rest and back first: a wiggle. So it starts at the frame of the opening
+    stretch (before any joint is GESTURE_TRIM_RAD from frame 0) nearest `pose`, and ends at the
+    frame of the closing stretch (after the last one that far from the last frame) nearest it.
+    A recording that never goes that far is played whole."""
+    def dev(a, b):
+        return max(abs(x - y) for x, y in zip(a, b))
+    n = len(frames)
+    head = next((i for i, f in enumerate(frames) if dev(f, frames[0]) > GESTURE_TRIM_RAD), n)
+    tail = next((i for i in range(n - 1, -1, -1) if dev(frames[i], frames[-1]) > GESTURE_TRIM_RAD),
+                -1)
+    if head >= n or tail < 0 or head > tail:
+        return 0, n - 1
+    i0 = min(range(head), key=lambda i: dev(frames[i], pose))
+    i1 = min(range(tail + 1, n), key=lambda i: dev(frames[i], pose))
+    return i0, i1
+
+
 def _is_number(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
@@ -2148,6 +2177,8 @@ class GesturePlayer:
                 return "failure", ("no measured arm pose (joint stream)" if start is None else
                                    f"the weight did not come in (state {st.get('state')})")
             time.sleep(0.05)
+        i0, i1 = gesture_span(g["frames"], [start[j] for j in ARM_SDK_JOINTS])
+        g = dict(g, frames=g["frames"][i0:i1 + 1])
         frame0 = dict(zip(ARM_SDK_JOINTS, g["frames"][0]))
         far = max(abs(start[j] - v) for j, v in frame0.items())
         lead = max(GESTURE_LEAD_MIN_S, far / GESTURE_LEAD_VEL)
@@ -2159,7 +2190,8 @@ class GesturePlayer:
         traj = Trajectory(self.ctl, plan, start=start, measured=self.ctl.measured,
                           hz=g["rate_hz"])
         with self.lock:
-            self.current.update(state="moving", lead_s=round(lead, 2))
+            self.current.update(state="moving", lead_s=round(lead, 2), duration=round(
+                (len(g["frames"]) - 1) / g["rate_hz"] / self.speed, 2))
             self.traj = traj
         if not self.ctl.run_trajectory(self.session, traj):
             return "failure", "the session ended before the gesture started"

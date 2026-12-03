@@ -145,7 +145,7 @@ RELAY_TOKEN=... ./relay_server.py              # spawns ./command_sender itself
 | `JOINT_CTL_MAX_ACC` | `2.0` | Read by `g1_joint_sender`: rad/s² — how fast a joint's speed may change (smooth starts and stops), capped at 10 |
 | `JOINT_CTL_STALL_FRAC` / `JOINT_CTL_STALL_MS` | `0.3` / `150` | Read by `g1_joint_sender`: a joint pushing over this share of its rated torque (beyond what holding the arm up costs) for this long, short of its command, stops where it is |
 | `JOINT_CTL_FEEDFORWARD` | `1` | Read by `g1_joint_sender`: share (0-1) of the arm's modelled weight sent as torque so the arm does not sag under the kp spring (rule 11 of `joint_ctl_core.hpp`); `0` turns it off |
-| `GESTURE_SPEED` | `0.5` | G1 only: the recorded gestures time-scaled (`t = frame / rate_hz / speed`), clamped 0.1-1.0. Read once at start-up; a gesture too long at this speed (over 60 s) is not offered |
+| `GESTURE_SPEED` | `1.0` | G1 only: the recorded gestures time-scaled (`t = frame / rate_hz / speed`), clamped 0.1-1.0. Read once at start-up; a gesture too long at this speed (over 60 s) is not offered |
 | `GESTURE_MAX_VEL` | `6.0` | G1 only: rad/s, capped at 6. The most a gesture may ask of a joint between two frames (one that needs more at `GESTURE_SPEED` is skipped at load), and passed to the sender's gesture profile |
 | `GESTURE_MAX_ACC` | `45` | Read by `g1_joint_sender` in the gesture profile only: rad/s², capped at 60 |
 | `GESTURE_STALL_FRAC` | `0.3` | Read by `g1_joint_sender` in the gesture profile only: rule 8's share of the rated torque, 0.1-0.8. **The knob to tune on the robot** if fast arms trip the stall guard on their own inertia |
@@ -243,8 +243,13 @@ Each gesture is a joint-control session of its own (`GesturePlayer` in `relay_se
 relay spawns `g1_joint_sender` with `JOINT_CTL_PROFILE=gesture` — the recording's speed (6 rad/s,
 45 rad/s² by default, capped at 6 and 60; the fastest recording, high_wave, needs 5.45 rad/s and
 ~44 rad/s² over 100 ms at full speed), its own stall share, a 1 s weight ramp and **no hands** —
-waits for the weight to be in, moves from the measured pose to frame 0 at 0.5 rad/s (at least
-1 s), feeds the frames at the recording's 50 Hz time-scaled by `GESTURE_SPEED`, and releases.
+waits for the weight to be in, moves from the measured pose to the first frame at 1 rad/s (at
+least 0.3 s), feeds the frames at the recording's 50 Hz time-scaled by `GESTURE_SPEED`, and
+releases. It does not play the recording whole: each one opens with Unitree's arms going from
+Run's rest pose (elbows 47°) to where the action starts (near Walk's rest, 56°) and closes with
+the way back, and played from Walk that was a visible wiggle (2026-12-03). `gesture_span` starts
+at the frame of that opening stretch nearest the arm's measured pose and ends at the closing
+stretch's frame nearest it.
 Every other rule of `joint_ctl_core.hpp` holds (Walk only, dead-man, temperature, stall). The
 Joints page's own profile is untouched.
 
