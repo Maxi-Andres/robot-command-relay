@@ -538,3 +538,14 @@ def test_the_span_skips_the_way_from_runs_rest_pose():
     assert i0 < 10 and i1 >= 15, "the motion proper is kept"
     still = [list(REST)] * 10
     assert relay_server.gesture_span(still, walk_rest) == (0, 9), "a small one plays whole"
+
+
+def test_the_span_starts_where_the_motion_starts():
+    """Catches the 2026-12-03 delay: of the opening frames near the arm's pose, the LAST one is
+    played first — still frames before the motion are waiting with nothing to see."""
+    walk_rest = list(REST)
+    out = list(REST)
+    out[4] += math.radians(60)
+    frames = [walk_rest] * 30 + [out] * 5 + [walk_rest] * 30
+    i0, i1 = relay_server.gesture_span(frames, walk_rest)
+    assert (i0, i1) == (29, 35)

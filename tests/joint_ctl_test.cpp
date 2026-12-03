@@ -718,9 +718,9 @@ int main() {
 
         Config g;
         check(apply_profile(g, "gesture", FakeEnv{}) && near(g.max_vel, 6.0f) &&
-                  near(g.max_acc, 45.0f) && near(g.stall_frac, 0.3f) && near(g.ramp_s, 1.0f) &&
+                  near(g.max_acc, 45.0f) && near(g.stall_frac, 0.3f) && near(g.ramp_s, 0.3f) &&
                   !g.hands,
-              "gesture profile, nothing set: 6 rad/s, 45 rad/s², stall 0.3, 1 s ramp, no hands");
+              "gesture profile, nothing set: 6 rad/s, 45 rad/s², stall 0.3, 0.3 s ramp, no hands");
         Config gc;
         apply_profile(gc, "gesture", FakeEnv{{{"GESTURE_MAX_VEL", "50"},
                                               {"GESTURE_MAX_ACC", "1000"},
@@ -768,7 +768,7 @@ int main() {
         };
         float lag, err, ramp;
         chase(g, lag, err, ramp);
-        check(ramp > 0.95f && ramp < 1.1f, "gesture profile: the weight is in after ~1 s");
+        check(ramp > 0.28f && ramp < 0.35f, "gesture profile: the weight is in after ~0.3 s");
         check(lag < 0.40f && err < 1e-4f,
               "gesture profile: keeps up with 5.45 rad/s (lag < 0.4 rad) and arrives");
         chase(d, lag, err, ramp);

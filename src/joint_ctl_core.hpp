@@ -229,9 +229,10 @@ struct Config {
 //             A max_acc under what a gesture needs does not break it, it lags it: following a
 //             target moving at v the command trails it by v/(2·max_acc) seconds (~50 ms at
 //             high_wave's peak with 45).
-//             The weight ramp is 1 s instead of 2: a gesture starts where the arm is and ends at
-//             the rest pose it was recorded from, so there is little for the hand-over to blend,
-//             and the session is two seconds shorter.
+//             The weight ramp is 0.3 s instead of 2: a gesture starts where the arm is (the
+//             relay trims the recording to the frame nearest it) and holds that pose while the
+//             weight comes in, so there is nothing for the hand-over to blend. It was 1 s until
+//             2026-12-03, when the user found the arms slow to start: press to motion was ~1.6 s.
 //             No hands: the recordings have no fingers, and a gesture must never move them.
 //             STALL (rule 8) is the knob to tune on the robot: fast arms carry inertial torque
 //             that the gravity model does not, and may read as pushing. GESTURE_STALL_FRAC starts
@@ -256,7 +257,7 @@ constexpr Profile PROFILES[] = {
     {"default", "JOINT_CTL_MAX_VEL", 0.5f, 1.0f, "JOINT_CTL_MAX_ACC", 2.0f, 10.0f,
      "JOINT_CTL_STALL_FRAC", 0.3f, 2.0f, true},
     {"gesture", "GESTURE_MAX_VEL", 6.0f, 6.0f, "GESTURE_MAX_ACC", 45.0f, 60.0f,
-     "GESTURE_STALL_FRAC", 0.3f, 1.0f, false},
+     "GESTURE_STALL_FRAC", 0.3f, 0.3f, false},
 };
 
 // An env value as a number in [lo, hi]; unset, empty or not a number = `d`.

@@ -300,11 +300,12 @@ GESTURE_LEAD_MIN_S = 0.3
 # once every joint is within it of the last one; before and after is the recording's own way
 # from and back to Run's rest pose, which gesture_span trims to the frame nearest the arm.
 GESTURE_TRIM_RAD = math.radians(15.0)
+GESTURE_NEAR_RAD = math.radians(3.0)
 # How long /cmd waits for the sender's answer to `take` (it joins DDS and reads the robot once,
 # ~1.5 s): long enough that "not in Walk" comes back as a 409 to the caller, short enough for the
 # executor's 4 s timeout. The gesture itself never holds the HTTP call.
 GESTURE_TAKE_WAIT_S = 2.5
-# After the take: the weight ramp (1 s in the gesture profile) and a first measured pose.
+# After the take: the weight ramp (0.3 s in the gesture profile) and a first measured pose.
 GESTURE_READY_S = 3.0
 GESTURE_PREFIX = "gesture_"
 _GESTURE_NAME = re.compile(r"^[a-z0-9_]{1,40}$")
@@ -1961,8 +1962,14 @@ def gesture_span(frames, pose):
                 -1)
     if head >= n or tail < 0 or head > tail:
         return 0, n - 1
-    i0 = min(range(head), key=lambda i: dev(frames[i], pose))
-    i1 = min(range(tail + 1, n), key=lambda i: dev(frames[i], pose))
+    # Of the frames about as near as the nearest (GESTURE_NEAR_RAD more), the LAST of the opening
+    # stretch and the FIRST of the closing one: whatever the recording does near the arm's pose
+    # before the motion (still frames, a twitch) is waiting with nothing to see — ~0.6 s of it
+    # was half of the delay the user saw on 2026-12-03.
+    best0 = min(dev(frames[i], pose) for i in range(head))
+    best1 = min(dev(frames[i], pose) for i in range(tail + 1, n))
+    i0 = max(i for i in range(head) if dev(frames[i], pose) <= best0 + GESTURE_NEAR_RAD)
+    i1 = min(i for i in range(tail + 1, n) if dev(frames[i], pose) <= best1 + GESTURE_NEAR_RAD)
     return i0, i1
 
 
