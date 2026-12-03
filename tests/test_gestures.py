@@ -387,7 +387,8 @@ def test_a_gesture_plays_in_its_own_session_and_lets_go_at_the_end(rig):
     assert rig.gestures.traj.hz == 50.0, "fed at the recording's rate, not TRAJ_HZ"
     assert _wait(lambda: not rig.joint_control.busy()), "the session is over"
     assert rig.joints.subs == 0, "and it stopped watching the joint stream"
-    assert rig.sender.lines == ["stop_move"], "only the take's own stop reached command_sender"
+    # 2026-12-03: a gesture's take no longer stops the robot — it may play while walking.
+    assert rig.sender.lines == [], "nothing reached command_sender: no stop, no walk"
 
 
 def test_the_gesture_starts_from_where_the_arm_is(rig, monkeypatch):
@@ -456,14 +457,40 @@ def test_no_gesture_while_walking_to_a_point(rig):
     assert _sent(rig) == [], "nothing was spawned"
 
 
-def test_one_gesture_at_a_time_and_nothing_else_meanwhile(rig):
+def test_one_gesture_at_a_time_and_no_other_arm_command_meanwhile(rig):
     assert _post(rig, "/cmd", {"verb": "gesture_long_wave"})[0] == 200
     code, out = _post(rig, "/cmd", {"verb": "gesture_wave"})
     assert code == 409 and "long_wave is playing" in out["reply"]
-    for verb in ("move", "action_hug"):
-        assert _post(rig, "/cmd", {"verb": verb, "vx": 0.3})[0] == 409, verb
+    assert _post(rig, "/cmd", {"verb": "action_hug"})[0] == 409
     assert _post(rig, "/joints/control", {"op": "take"})[0] == 409
-    _post(rig, "/cmd", {"verb": "stop_move"})
+    _post(rig, "/cmd", {"verb": "stop_move", "arms": True})
+
+
+def test_the_robot_walks_while_a_gesture_plays(rig):
+    """The user's call, 2026-12-03 ("quiero que se pueda mover"): a move goes to the robot while
+    a gesture holds the arms, and the drive pad's stop on letting go of the stick stops the
+    walking only — the gesture goes on. The e-stop ({"arms": true}) still ends it."""
+    assert _post(rig, "/cmd", {"verb": "gesture_long_wave"})[0] == 200
+    assert _wait(lambda: _state(rig) == "moving")
+    assert _post(rig, "/cmd", {"verb": "move", "vx": 0.3})[0] == 200
+    assert any(ln.startswith("move 0.300") for ln in rig.sender.lines), "it walks"
+    assert _post(rig, "/cmd", {"verb": "stop_move"})[0] == 200
+    assert "stop_move" in rig.sender.lines, "the walking stopped"
+    assert not rig.joint_control.release_all("udp stop", soft=True), "a UDP stop too"
+    time.sleep(0.3)
+    assert _state(rig) == "moving" and "release" not in _sent(rig), "the gesture goes on"
+    assert _post(rig, "/cmd", {"verb": "stop_move", "arms": True})[0] == 200
+    assert _wait(lambda: _done(rig))
+    assert rig.gestures.status()["current"]["result"] == "cancelled"
+
+
+def test_the_joints_page_still_stands_the_robot(rig):
+    """Only a gesture lets the robot walk: an arm held from the Joints page refuses a move, and
+    any stop hands it back, as before."""
+    assert _post(rig, "/joints/control", {"op": "take"})[0] == 200
+    assert _post(rig, "/cmd", {"verb": "move", "vx": 0.3})[0] == 409
+    assert rig.joint_control.release_all("udp stop", soft=True), "a plain stop releases it"
+    assert _wait(lambda: not rig.joint_control.busy())
 
 
 def test_the_arms_are_spoken_for_before_the_sender_exists(rig, monkeypatch):
@@ -474,12 +501,14 @@ def test_the_arms_are_spoken_for_before_the_sender_exists(rig, monkeypatch):
 
     def take(*a, **kw):                     # the instant before the spawn
         seen["move"] = _post(rig, "/cmd", {"verb": "move", "vx": 0.3})[0]
+        seen["arm"] = _post(rig, "/cmd", {"verb": "action_hug"})[0]
         seen["page"] = real_take()[0]          # a page asking, default profile
         return real_take(*a, **kw)
 
     monkeypatch.setattr(ctl, "take", take)
     assert _post(rig, "/cmd", {"verb": "gesture_wave"})[0] == 200
-    assert seen == {"move": 409, "page": 409}
+    # A walk may go on (2026-12-03); an arm command or a page's take may not.
+    assert seen == {"move": 200, "arm": 409, "page": 409}
     assert _wait(lambda: _done(rig))
     assert not ctl.reserved, "and the reservation ends with the gesture"
 
@@ -490,7 +519,7 @@ def test_the_arms_are_spoken_for_before_the_sender_exists(rig, monkeypatch):
 def test_stop_move_cancels_the_gesture_and_releases_the_arms(rig):
     assert _post(rig, "/cmd", {"verb": "gesture_long_wave"})[0] == 200
     assert _wait(lambda: rig.gestures.status()["current"]["state"] == "moving")
-    code, _ = _post(rig, "/cmd", {"verb": "stop_move"})
+    code, _ = _post(rig, "/cmd", {"verb": "stop_move", "arms": True})
     assert code == 200
     assert _wait(lambda: _done(rig))
     cur = rig.gestures.status()["current"]
@@ -510,7 +539,7 @@ def test_a_stop_while_it_is_still_starting_wins(rig, monkeypatch):
                                                               {"verb": "gesture_wave"})))
     t.start()
     assert _wait(lambda: "take" in _sent(rig))
-    assert _post(rig, "/cmd", {"verb": "stop_move"})[0] == 200
+    assert _post(rig, "/cmd", {"verb": "stop_move", "arms": True})[0] == 200
     t.join()
     assert _wait(lambda: _done(rig))
     assert rig.gestures.status()["current"]["result"] == "cancelled"
@@ -596,7 +625,7 @@ def test_a_stop_while_holding_plays_the_way_back(rig):
     """A stop ends the hold instead of dropping the arms from the pose: back to rest, released."""
     assert _post(rig, "/cmd", {"verb": "gesture_hold"})[0] == 200
     assert _wait(lambda: _state(rig) == "holding")
-    assert _post(rig, "/cmd", {"verb": "stop_move"})[0] == 200
+    assert _post(rig, "/cmd", {"verb": "stop_move", "arms": True})[0] == 200
     assert _wait(lambda: _done(rig))
     assert rig.gestures.status()["current"]["result"] == "success"
     last = [ln for ln in _sent(rig) if ln.startswith("targets")][-1]

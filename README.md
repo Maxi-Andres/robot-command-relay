@@ -260,6 +260,13 @@ pressed again** — `/cmd gesture_<name>` while it holds answers `ok gesture <na
 — or a stop arrives; either plays the way back to rest and only then releases the arms. Any other
 gesture meanwhile is a 409 ("press it again to end it"). A forgotten hold ends by itself after
 `GESTURE_HOLD_MAX_S` (600 s). The state reads `holding` in `/health`.
+
+**Walking during a gesture** (2026-12-03). The robot may walk while a gesture plays or holds:
+`move` (HTTP and UDP) goes through while the arms are a gesture's (`JointControl.gesture_held`),
+and a gesture's take does not stop the robot. A plain stop — the drive pad's on letting go of the
+stick, any UDP stop — only stops the walking; **`stop_move` with `{"arms": true}`** (the app's
+e-stop) also ends the gesture (a held one plays its way back first). The Joints page and planners
+keep the old rule: the robot stands while they hold an arm, and any stop hands it back.
 Every other rule of `joint_ctl_core.hpp` holds (Walk only, dead-man, temperature, stall). The
 Joints page's own profile is untouched.
 

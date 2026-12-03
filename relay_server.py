@@ -1082,10 +1082,11 @@ class UdpControl:
             # Not rate limited: repeating a stop is harmless, refusing one is not.
             self.order.stop(ts, robot_now)
             if self.joint_control is not None:
-                self.joint_control.release_all("udp stop")
+                self.joint_control.release_all("udp stop", soft=True)
             line, verb, detail = "stop_move", "stop_move", "-"
         else:
-            if self.joint_control is not None and self.joint_control.busy():
+            if self.joint_control is not None and self.joint_control.busy() and \
+                    not self.joint_control.gesture_held():
                 self.stats["arms_held"] += 1     # no walking while the page holds an arm
                 return None
             if not self.order.admit_move(ts):
@@ -1566,6 +1567,14 @@ class JointControl:
         proc = self.proc
         return proc is not None and proc.poll() is None
 
+    def gesture_held(self):
+        """The arms are a GESTURE's (reserved for it, or its sender's session): the robot may
+        walk meanwhile, and a plain stop only stops the walking. The user's call, 2026-12-03:
+        "quiero que se pueda mover" — the drive pad's stop on letting go of the stick ended the
+        gesture, and the arms held refused every move. The Joints page and planners keep the
+        old rule: the robot stands while they hold an arm, and any stop hands it back."""
+        return self.reserved or (self.alive() and self.profile == "gesture")
+
     def busy(self):
         """The arms are spoken for: a session holds them, or a gesture is about to take them
         (`reserved`, set by GesturePlayer while its sender starts). What /cmd, UDP and the walk
@@ -1645,11 +1654,13 @@ class JointControl:
                 return 409, {"ok": False, "error": "the arms are already being controlled",
                              **self.state}
             # Nothing may be walking or playing an arm action when the arms are taken; and
-            # nothing already in flight may start a walk after this point.
-            if self.order is not None:
-                self.order.stop(None, time.time())
-            if self.cmd_sender is not None:
-                self.cmd_sender.send("stop_move")
+            # nothing already in flight may start a walk after this point. Except a gesture's:
+            # it plays while the robot walks (gesture_held).
+            if profile != "gesture":
+                if self.order is not None:
+                    self.order.stop(None, time.time())
+                if self.cmd_sender is not None:
+                    self.cmd_sender.send("stop_move")
             while not self.replies.empty():
                 self.replies.get_nowait()
             # Always named, never inherited: a JOINT_CTL_PROFILE left in relay.env must not make
@@ -1923,8 +1934,12 @@ class JointControl:
                 return None
             return self._send("release")
 
-    def release_all(self, why):
-        """Hand the arms back whoever holds them (a stop pressed anywhere, shutdown)."""
+    def release_all(self, why, soft=False):
+        """Hand the arms back whoever holds them (a stop pressed anywhere, shutdown). `soft`: a
+        stop that only means "stop walking" (the drive pad letting go of the stick, the UDP
+        stop) — it leaves a gesture's arms alone; the e-stop sends {"arms": true}."""
+        if soft and self.gesture_held():
+            return False
         hook = self.on_release_all
         if hook is not None and hook(why) == "ending":
             # A gesture holding its pose: it plays the way back to rest, then releases.
@@ -4145,13 +4160,16 @@ class Handler(BaseHTTPRequestHandler):
             self.server.walk.cancel(f"{verb} from {src}", stop=verb == "stop_move")
         if verb == "stop_move":
             self.server.order.stop(ts, time.time())
-            # A stop pressed anywhere also hands back an arm held from the Joints page.
+            # A stop pressed anywhere also hands back an arm held from the Joints page; a
+            # gesture's only with {"arms": true} (the e-stop): a plain one stops the walking.
             if self.server.joint_control is not None:
-                self.server.joint_control.release_all(f"stop_move from {src}")
-        # While the page (or a gesture) holds an arm, the robot stands: no walking, no arm action
-        # fighting it.
+                self.server.joint_control.release_all(f"stop_move from {src}",
+                                                      soft=payload.get("arms") is not True)
+        # While the page holds an arm, the robot stands: no walking, no arm action fighting it.
+        # While a gesture does, it may walk (gesture_held), but no arm action.
         elif (self.server.joint_control is not None and self.server.joint_control.busy()
-              and (verb in ARG_VERBS or verb in G1_ACTIONS)):
+              and (verb in G1_ACTIONS or (verb in ARG_VERBS and not (
+                  verb == "move" and self.server.joint_control.gesture_held())))):
             audit(src, verb, "-", "rejected-arms-held")
             return self._json(409, {"ok": False, "reply": "err the arms are held (the Joints page "
                                     "or a gesture): release them first"})
