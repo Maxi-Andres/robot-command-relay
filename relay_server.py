@@ -2180,6 +2180,10 @@ class GesturePlayer:
                              "cancel the walk first"}
             self.ctl.reserved = True        # from here no walk, move or other take
             self.cancelled.clear()
+            # A page that let go of an adopted gesture left adopt_req set: the next gesture
+            # froze at once and ended "released" (2026-12-03). Every play starts clean.
+            self.adopt_req.clear()
+            self.resume_req.clear()
             self.cancel_reason = None
             self.traj, self.session = None, None
             self.current = {"name": name, "state": "starting", "t": 0.0,
@@ -2393,8 +2397,8 @@ class GesturePlayer:
                 time.sleep(0.05)
         finally:
             self.adopted.clear()
-        self.adopt_req.clear()
-        self.resume_req.clear()
+            self.adopt_req.clear()
+            self.resume_req.clear()
         reply = self.ctl.set_profile(self.session, "gesture")
         log(f"gesture {g['name']}: back from the Joints page ({reply})")
         return None

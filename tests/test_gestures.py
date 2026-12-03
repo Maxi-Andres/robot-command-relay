@@ -756,3 +756,15 @@ def test_the_e_stop_ends_an_adopted_gesture_and_a_plain_stop_does_not(rig):
     assert rig.gestures.status()["current"]["result"] == "cancelled"
     assert _sent(rig).count("release") == 1
     assert out["session"]
+
+
+def test_after_the_page_lets_go_the_next_gesture_plays(rig):
+    """Catches 2026-12-03 on the robot: after "let go of everything" from the Joints page every
+    Silk gesture froze at once (dead-man, then released) — the adoption was never cleared."""
+    out = _adopt(rig)
+    _post(rig, "/joints/control", {"op": "release", "session": out["session"]})
+    assert _wait(lambda: _done(rig) and not rig.joint_control.busy())
+    assert _post(rig, "/cmd", {"verb": "gesture_wave"})[0] == 200
+    assert _wait(lambda: _done(rig))
+    cur = rig.gestures.status()["current"]
+    assert cur["name"] == "wave" and cur["result"] == "success", cur
