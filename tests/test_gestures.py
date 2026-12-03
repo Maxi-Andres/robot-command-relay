@@ -144,9 +144,9 @@ def _wait(cond, timeout=5.0):
     return False
 
 
-def _gesture_file(directory, name, frames, rate=50, joints=None, file_name=None):
+def _gesture_file(directory, name, frames, rate=50, joints=None, file_name=None, **extra):
     d = {"name": name, "source": "test", "rate_hz": rate, "joints": joints or list(JOINTS),
-         "q": frames, "recorded": "test"}
+         "q": frames, "recorded": "test", **extra}
     path = directory / f"{file_name or name}.json"
     path.write_text(json.dumps(d), encoding="utf-8")
     return path
@@ -158,6 +158,16 @@ def _wave(n=11, step=0.01):
     for i in range(n):
         f = list(REST)
         f[4] += step * min(i, n - 1 - i)
+        out.append(f)
+    return out
+
+
+def _held():
+    """REST, the left elbow 0.5 rad out (frame 15, the held pose), back to REST: 31 frames."""
+    out = []
+    for i in range(31):
+        f = list(REST)
+        f[4] += 0.05 * max(0, min(i - 5, 25 - i, 10))
         out.append(f)
     return out
 
@@ -179,6 +189,7 @@ def rig(tmp_path, monkeypatch):
     gdir.mkdir()
     _gesture_file(gdir, "wave", _wave())
     _gesture_file(gdir, "long_wave", _wave(n=200, step=0.002))
+    _gesture_file(gdir, "hold", _held(), hold_at=15)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), relay_server.Handler)
     srv.token = TOKEN
@@ -332,7 +343,7 @@ def test_gesture_verbs_are_reported_with_the_others(rig):
     body = _health(rig)
     assert {"gesture_wave", "gesture_long_wave"} <= set(body["verbs"])
     assert "stop_move" in body["verbs"]
-    assert body["gestures"]["available"] == ["long_wave", "wave"]
+    assert body["gestures"]["available"] == ["hold", "long_wave", "wave"]
     code, out = _post(rig, "/cmd", {"verb": "gesture_nope"})
     assert code == 400 and "gesture_wave" in out["allowed"]
 
@@ -549,3 +560,71 @@ def test_the_span_starts_where_the_motion_starts():
     frames = [walk_rest] * 30 + [out] * 5 + [walk_rest] * 30
     i0, i1 = relay_server.gesture_span(frames, walk_rest)
     assert (i0, i1) == (29, 35)
+
+
+# --------------------------------------------------------------------------- #
+# Holding a pose (hold_at): until pressed again, 2026-12-03
+# --------------------------------------------------------------------------- #
+def _state(srv):
+    return srv.gestures.status()["current"]["state"]
+
+
+def test_a_held_gesture_keeps_its_pose_until_pressed_again(rig):
+    """Catches the user's complaint of 2026-12-03 — hug and present "lo hace y lo corta": a
+    gesture with hold_at must stop at its pose and keep it, arms held, until the same button is
+    pressed again; then the way back plays and only then the arms are released."""
+    assert _post(rig, "/cmd", {"verb": "gesture_hold"})[0] == 200
+    assert _wait(lambda: _state(rig) == "holding")
+    time.sleep(0.6)
+    assert _state(rig) == "holding" and "release" not in _sent(rig), "still holding"
+    held = [ln for ln in _sent(rig) if ln.startswith("targets")][-1]
+    elbow = float(held.split()[held.split().index("left_elbow") + 1])
+    assert elbow == pytest.approx(REST[4] + 0.5, abs=0.02), "at the held pose"
+    code, out = _post(rig, "/cmd", {"verb": "gesture_hold"})
+    assert code == 200 and "back to rest" in out["reply"]
+    assert _wait(lambda: _done(rig))
+    assert rig.gestures.status()["current"]["result"] == "success"
+    lines = _sent(rig)
+    last = [ln for ln in lines if ln.startswith("targets")][-1]
+    elbow = float(last.split()[last.split().index("left_elbow") + 1])
+    # Within GESTURE_NEAR_RAD of rest: gesture_span ends at the first frame that near.
+    assert elbow == pytest.approx(REST[4], abs=0.06), "it went back before letting go"
+    assert lines.index("release") > lines.index(last)
+
+
+def test_a_stop_while_holding_plays_the_way_back(rig):
+    """A stop ends the hold instead of dropping the arms from the pose: back to rest, released."""
+    assert _post(rig, "/cmd", {"verb": "gesture_hold"})[0] == 200
+    assert _wait(lambda: _state(rig) == "holding")
+    assert _post(rig, "/cmd", {"verb": "stop_move"})[0] == 200
+    assert _wait(lambda: _done(rig))
+    assert rig.gestures.status()["current"]["result"] == "success"
+    last = [ln for ln in _sent(rig) if ln.startswith("targets")][-1]
+    assert float(last.split()[last.split().index("left_elbow") + 1]) == \
+        pytest.approx(REST[4], abs=0.06)
+    assert "release" in _sent(rig)
+
+
+def test_another_gesture_while_one_holds_is_refused(rig):
+    assert _post(rig, "/cmd", {"verb": "gesture_hold"})[0] == 200
+    assert _wait(lambda: _state(rig) == "holding")
+    code, out = _post(rig, "/cmd", {"verb": "gesture_wave"})
+    assert code == 409 and "press it again" in out["reply"]
+    assert _state(rig) == "holding"
+    _post(rig, "/cmd", {"verb": "gesture_hold"})
+    assert _wait(lambda: _done(rig))
+
+
+def test_hold_at_must_be_inside_the_recording(tmp_path):
+    for bad in (0, 30, 99, "5", True):
+        path = _gesture_file(tmp_path, "h", _held(), hold_at=bad)
+        with pytest.raises(ValueError):
+            relay_server.load_gesture(str(path), 1.0, 6.0)
+
+
+def test_the_hold_gestures_carry_hold_at():
+    """The six Unitree actions that keep a pose (measured 2026-12-02/03) are files with hold_at;
+    the ones that move and come back by themselves are not."""
+    lib = relay_server.load_gestures(str(REPO / "gestures"), 1.0, 6.0)
+    held = {n for n, g in lib.items() if g["hold_at"] is not None}
+    assert held == {"hug", "present", "present_right", "x_ray", "reject", "shake_hand"}

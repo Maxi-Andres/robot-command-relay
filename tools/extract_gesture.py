@@ -44,6 +44,14 @@ ACTIONS = {
     529: "present", 563: "x_ray", 550: "present_right", 547: "reject", 552: "shake_hand",
     541: "high_five",
 }
+# The actions that go to a pose and HOLD it, measured 2026-12-02/03: Unitree keeps the pose ~19 s
+# (back at rest 22-23 s after the request) unless the app ends it sooner; left_kiss, ballerina,
+# clap and high_wave move and come back by themselves. For these the held stretch is cut out
+# (split_hold) and the file gets "hold_at", the frame where the relay holds the pose until the
+# operator presses the gesture again (the user's call, 2026-12-03: "que lo mantenga hasta que yo
+# lo toque devuelta").
+HOLDS = {"hug", "present", "present_right", "x_ray", "reject", "shake_hand"}
+FAR_TOL = math.radians(15.0)   # a held pose is at least this far from rest
 REST_TOL = math.radians(4.0)   # every arm joint within this of the pre-action pose
 REST_HOLD_S = 0.5
 MOVE_TOL = math.radians(2.0)   # the action has started once any joint moved this much
@@ -51,6 +59,8 @@ MIN_PEAK = math.radians(10.0)  # and only counts as back at rest once it went th
 SAME_PEAK = math.radians(5.0)  # two takes this close in reach: the shorter one wins
 MAX_S = 30.0
 HOLD_MAX_S = 1.5
+HOLD_NEAR = math.radians(3.0)   # the held stretch: every frame this close to the held pose
+BLEND_FRAMES = 10               # arrival -> departure, where the hold was cut
 STILL_RAD_S = math.radians(3.0)  # every joint slower than this = the arms are holding
 
 
@@ -136,6 +146,44 @@ def squeeze_holds(frames, rate):
     return out
 
 
+def hold_index(frames, rest, rate):
+    """The middle frame of the longest still stretch away from rest (the held pose), or None."""
+    best, start = (0, None), None
+    for i in range(1, len(frames) + 1):
+        still = i < len(frames) and \
+            max(abs(a - b) for a, b in zip(frames[i], frames[i - 1])) * rate < STILL_RAD_S and \
+            max(abs(a - b) for a, b in zip(frames[i], rest)) > FAR_TOL
+        if still and start is None:
+            start = i
+        elif not still and start is not None:
+            best = max(best, (i - start, start))
+            start = None
+    n, start = best
+    return None if start is None else start + n // 2
+
+
+def split_hold(frames, rest, rate):
+    """(frames, hold_at): the held stretch around hold_index cut out — the frames up to the
+    arrival, then a BLEND_FRAMES blend to the departure frame, then the way back. hold_at = the
+    arrival frame. (frames, None) when there is no held pose."""
+    h = hold_index(frames, rest, rate)
+    if h is None:
+        return frames, None
+    pose = frames[h]
+
+    def near(i):
+        return max(abs(a - b) for a, b in zip(frames[i], pose)) <= HOLD_NEAR
+    a = h
+    while a > 0 and near(a - 1):
+        a -= 1
+    d = h
+    while d < len(frames) - 1 and near(d + 1):
+        d += 1
+    blend = [[round(x + (y - x) * k / BLEND_FRAMES, 4) for x, y in zip(frames[a], frames[d])]
+             for k in range(1, BLEND_FRAMES)]
+    return frames[:a + 1] + blend + frames[d:], a
+
+
 def main():
     cap = sys.argv[1]
     out_dir = arg("--out", "gestures")
@@ -157,6 +205,9 @@ def main():
             print(f"{name:14s} skipped: {why}")
             continue
         frames = squeeze_holds([[round(x, 4) for x in rest], *resample(rows, i0, i1, rate)], rate)
+        hold_at = None
+        if name in HOLDS:
+            frames, hold_at = split_hold(frames, rest, rate)
         dur = (len(frames) - 1) / rate
         peak = max(max(abs(a - b) for a, b in zip(f, rest)) for f in frames)
         print(f"  take {name:14s} at {t_req:.1f}: {dur:5.1f} s, peak {math.degrees(peak):5.1f} deg")
@@ -170,6 +221,7 @@ def main():
             "rate_hz": rate,
             "joints": JOINTS,
             "q": frames,
+            **({"hold_at": hold_at} if hold_at is not None else {}),
             "recorded": f"{os.path.basename(cap)} t_unix {t_req:.3f}, end: {why}",
         })
     for name, (peak, dur, n, why, doc) in best.items():

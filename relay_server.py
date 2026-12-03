@@ -300,6 +300,12 @@ GESTURE_LEAD_MIN_S = 0.3
 # once every joint is within it of the last one; before and after is the recording's own way
 # from and back to Run's rest pose, which gesture_span trims to the frame nearest the arm.
 GESTURE_TRIM_RAD = math.radians(15.0)
+# A gesture whose file has "hold_at" (hug, present, present_right, x_ray, reject, shake_hand: the
+# Unitree ones that go to a pose and keep it) stops there and HOLDS until the operator presses it
+# again, or a stop arrives — both play the way back to rest before the release. The user's call,
+# 2026-12-03: "que lo mantenga hasta que yo lo toque devuelta" (Unitree's own let go after ~19 s).
+# This cap only covers a forgotten one (the app closed with the pose held).
+GESTURE_HOLD_MAX_S = 600.0
 GESTURE_NEAR_RAD = math.radians(3.0)
 # How long /cmd waits for the sender's answer to `take` (it joins DDS and reads the robot once,
 # ~1.5 s): long enough that "not in Walk" comes back as a 409 to the caller, short enough for the
@@ -1394,8 +1400,13 @@ class Trajectory:
     (not there TRAJ_SETTLE_S after the end, or no measured pose to tell), failure (a stall, a hot
     motor, the release, the sender refusing) — and cancel, which freezes the arm where it is."""
 
-    def __init__(self, ctl, points, start=None, measured=None, hz=None):
+    def __init__(self, ctl, points, start=None, measured=None, hz=None, hold_t=None):
         self.ctl = ctl
+        # A gesture's held pose: at `hold_t` the clock stops (the pose there keeps being sent)
+        # until hold_go is set, then the rest plays. None = no hold.
+        self.hold_t = hold_t
+        self.hold_go = threading.Event()
+        self.holding = False
         self.points = points
         self.start = dict(start or {})
         self.measured = measured or (lambda: None)
@@ -1459,6 +1470,11 @@ class Trajectory:
         period = 1.0 / self.hz
         while True:
             self.t = time.monotonic() - t0
+            self.holding = (self.hold_t is not None and not self.hold_go.is_set()
+                            and self.t >= self.hold_t)
+            if self.holding:
+                t0 = time.monotonic() - self.hold_t     # the clock waits at the held pose
+                self.t = self.hold_t
             if self.cancelled.is_set():
                 # Freeze: the goal becomes where the arm IS (or the last pose sent), so the
                 # sender stops it with its own deceleration instead of finishing the motion.
@@ -1906,8 +1922,10 @@ class JointControl:
     def release_all(self, why):
         """Hand the arms back whoever holds them (a stop pressed anywhere, shutdown)."""
         hook = self.on_release_all
-        if hook is not None:
-            hook(why)
+        if hook is not None and hook(why) == "ending":
+            # A gesture holding its pose: it plays the way back to rest, then releases.
+            log(f"joint control: {why} ends a held gesture (back to rest, then released)")
+            return True
         with self.lock:
             if not self.alive():
                 return False
@@ -2011,8 +2029,12 @@ def load_gesture(path, speed=None, max_vel=None):
         if not isinstance(frame, list) or len(frame) != len(ARM_SDK_JOINTS) or \
                 not all(_is_number(v) and abs(v) <= math.pi for v in frame):
             raise ValueError(f"frame {n}: {len(ARM_SDK_JOINTS)} finite angles within +-pi")
+    hold_at = d.get("hold_at")
+    if hold_at is not None and (isinstance(hold_at, bool) or not isinstance(hold_at, int)
+                                or not 0 < hold_at < len(frames) - 1):
+        raise ValueError("hold_at must be a frame index inside the recording")
     g = {"name": stem, "rate_hz": float(rate), "frames": [[float(v) for v in f] for f in frames],
-         "duration": round((len(frames) - 1) / rate / speed, 2)}
+         "duration": round((len(frames) - 1) / rate / speed, 2), "hold_at": hold_at}
     validate_trajectory(gesture_points(g, speed, GESTURE_LEAD_MIN_S), set(ARM_SDK_JOINTS),
                         max_vel=max_vel)
     return g
@@ -2049,7 +2071,9 @@ class GesturePlayer:
       * REFUSED (409) while the arms are held (the Joints page, a planner, a gesture still
         handing them back), while a walk to a point runs, or while another gesture plays.
       * A STOP from anywhere (JointControl.release_all: /cmd stop_move, the UDP stop) cancels it
-        and the arms are released; so does the relay shutting down.
+        and the arms are released; so does the relay shutting down. While a gesture HOLDS its
+        pose (hold_at, GESTURE_HOLD_MAX_S) a stop, or the same gesture pressed again, ends the
+        hold instead: the way back to rest plays, then the release.
       * /cmd answers once the sender has answered `take` (or after GESTURE_TAKE_WAIT_S), never
         after the motion: status() — in /health — carries name, state, t, duration, result.
     """
@@ -2061,7 +2085,7 @@ class GesturePlayer:
         self.max_vel = GESTURE_MAX_VEL if max_vel is None else max_vel
         self.walk = walk
         self.lock = threading.Lock()
-        # {name, state: starting | moving | releasing | done, t, duration, lead_s, speed,
+        # {name, state: starting | moving | holding | releasing | done, t, duration, lead_s, speed,
         #  result: success | uncertain | failure | cancelled | refused, reason}
         self.current = None
         self.traj = None
@@ -2089,6 +2113,14 @@ class GesturePlayer:
             return 400, {"ok": False, "reply": f"err no gesture {name!r}"}
         with self.lock:
             if self.playing():
+                cur, traj = self.current, self.traj
+                if cur["state"] == "holding" and traj is not None:
+                    if cur["name"] == name:
+                        traj.hold_go.set()
+                        return 200, {"ok": True, "reply": f"ok gesture {name}: back to rest",
+                                     "gesture": name, "state": "moving"}
+                    return 409, {"ok": False, "reply": f"err gesture {cur['name']} is holding "
+                                 "its pose: press it again to end it"}
                 return 409, {"ok": False,
                              "reply": f"err gesture {self.current['name']} is playing"}
             if self.ctl.busy():
@@ -2122,6 +2154,11 @@ class GesturePlayer:
         with self.lock:
             if not self.playing():
                 return False
+            traj = self.traj
+            if self.current["state"] == "holding" and traj is not None and \
+                    why != "relay shutting down":
+                traj.hold_go.set()
+                return "ending"
             self.cancel_reason = why
             self.cancelled.set()
             traj = self.traj
@@ -2185,6 +2222,8 @@ class GesturePlayer:
                                    f"the weight did not come in (state {st.get('state')})")
             time.sleep(0.05)
         i0, i1 = gesture_span(g["frames"], [start[j] for j in ARM_SDK_JOINTS])
+        hold = g.get("hold_at")
+        hold = hold - i0 if hold is not None and i0 < hold < i1 else None
         g = dict(g, frames=g["frames"][i0:i1 + 1])
         frame0 = dict(zip(ARM_SDK_JOINTS, g["frames"][0]))
         far = max(abs(start[j] - v) for j, v in frame0.items())
@@ -2194,17 +2233,28 @@ class GesturePlayer:
                                        start, self.max_vel)
         except ValueError as exc:
             return "failure", str(exc)
+        hold_t = None if hold is None else lead + hold / (g["rate_hz"] * self.speed)
         traj = Trajectory(self.ctl, plan, start=start, measured=self.ctl.measured,
-                          hz=g["rate_hz"])
+                          hz=g["rate_hz"], hold_t=hold_t)
         with self.lock:
             self.current.update(state="moving", lead_s=round(lead, 2), duration=round(
                 (len(g["frames"]) - 1) / g["rate_hz"] / self.speed, 2))
             self.traj = traj
         if not self.ctl.run_trajectory(self.session, traj):
             return "failure", "the session ended before the gesture started"
+        held_since = None
         while traj.thread.is_alive():
             if self.cancelled.is_set():
                 traj.cancelled.set()
+            if traj.holding and held_since is None:
+                held_since = time.monotonic()
+                self._set(state="holding")
+            elif traj.holding and time.monotonic() - held_since > GESTURE_HOLD_MAX_S:
+                log(f"gesture {g['name']}: held {GESTURE_HOLD_MAX_S:.0f} s, back to rest")
+                traj.hold_go.set()
+            elif not traj.holding and held_since is not None and \
+                    self.current["state"] == "holding":
+                self._set(state="moving")
             traj.thread.join(0.1)
         if traj.state == "cancelled" and self.cancel_reason:
             return "cancelled", self.cancel_reason

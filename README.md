@@ -250,6 +250,15 @@ Run's rest pose (elbows 47°) to where the action starts (near Walk's rest, 56°
 the way back, and played from Walk that was a visible wiggle (2026-12-03). `gesture_span` starts
 at the frame of that opening stretch nearest the arm's measured pose and ends at the closing
 stretch's frame nearest it.
+
+**Held poses.** Six of Unitree's actions go to a pose and keep it (hug, present, present_right,
+x_ray, reject, shake_hand; measured 2026-12-02/03: Unitree holds ~19 s, then goes back to rest by
+itself). Their files carry `hold_at`, the frame where the pose is reached (the extractor cuts the
+held stretch out, `split_hold`). The relay stops there and **holds until the same gesture is
+pressed again** — `/cmd gesture_<name>` while it holds answers `ok gesture <name>: back to rest`
+— or a stop arrives; either plays the way back to rest and only then releases the arms. Any other
+gesture meanwhile is a 409 ("press it again to end it"). A forgotten hold ends by itself after
+`GESTURE_HOLD_MAX_S` (600 s). The state reads `holding` in `/health`.
 Every other rule of `joint_ctl_core.hpp` holds (Walk only, dead-man, temperature, stall). The
 Joints page's own profile is untouched.
 
@@ -260,7 +269,7 @@ back), while a walk to a point runs, or while another gesture plays; and while a
 `move`, the arm actions and `take` are refused as for the Joints page. **`stop_move` (HTTP or
 UDP) cancels it and releases the arms**; so does the relay shutting down. `GET /health` lists the
 `gesture_*` verbs with the others and reports `gestures: {available, speed, max_vel, current:
-{name, state: starting | moving | releasing | done, t, duration, lead_s, result: success |
+{name, state: starting | moving | holding | releasing | done, t, duration, lead_s, result: success |
 uncertain | failure | cancelled | refused, reason}}`. The files are checked at start-up (joints
 in `ARM_SDK_JOINTS` order, finite, within ±π, at most 600 frames, and within 60 s and
 `GESTURE_MAX_VEL` at `GESTURE_SPEED`); a bad one is skipped with a log line. The verbs are the
